@@ -1,0 +1,50 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "TaskMoney",
+  "version": "0.1.0",
+  "identifier": "app.taskmoney.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev -- --hostname 0.0.0.0 --port 3000",
+    "beforeBuildCommand": "npm run build",
+    "devUrl": "http://localhost:3000",
+    "frontendDist": "../out"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "main",
+        "title": "TaskMoney",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 960,
+        "minHeight": 640,
+        "resizable": true,
+        "fullscreen": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "publisher": "TaskMoney",
+    "category": "Productivity",
+    "shortDescription": "Offline tasks and finance dashboard",
+    "longDescription": "TaskMoney is an offline-first desktop app for tasks, finances, goals, debts, and subscriptions.",
+    "windows": {
+      "nsis": {
+        "installMode": "perMachine",
+        "displayLanguageSelector": true
+      }
+    }
+  }
+}
