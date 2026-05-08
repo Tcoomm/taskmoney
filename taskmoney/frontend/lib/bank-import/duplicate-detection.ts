@@ -25,6 +25,7 @@ export function findDuplicate(row: ParsedBankRow, existing: Transaction[], accou
       const transactionDescription = normalizeDescription(transaction.raw_description ?? transaction.description ?? transaction.title);
       return (
         transaction.account_id === accountId &&
+        transaction.type === row.kind &&
         transaction.currency === row.currency &&
         dayDiff(transaction.date, row.date ?? "") <= 1 &&
         Math.abs(Math.abs(toNumber(transaction.amount)) - amount) < 0.01 &&

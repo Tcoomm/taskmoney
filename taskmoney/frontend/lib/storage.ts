@@ -1,6 +1,8 @@
-import { convertCurrency, createFallbackRates, fetchCbrRates } from "@/lib/currency";
+import { convertCurrency, createFallbackRates, fetchCbrRates, getConversionQuote } from "@/lib/currency";
+import { suggestCategory } from "@/lib/bank-import/categorization";
 import type { CommitBankImportInput, CommitBankImportResult } from "@/lib/bank-import/types";
-import { createEmptyData, type LocalData } from "@/lib/local-data";
+import { categoryDisplayColor } from "@/lib/category-colors";
+import { createDefaultCategories, createEmptyData, type LocalData } from "@/lib/local-data";
 import { exchangeBalanceProvider } from "@/lib/providers/exchange-balance-provider";
 import { supportedWalletNetworks, walletBalanceProvider } from "@/lib/providers/wallet-balance-provider";
 import { readStoredState, resetStoredState, writeStoredState } from "@/lib/storage/index";
@@ -15,6 +17,7 @@ import type {
   CryptoNetwork,
   CryptoWallet,
   CurrencyCode,
+  CurrencyRateEntry,
   DailyExpensePoint,
   DashboardSummary,
   Debt,
@@ -81,18 +84,55 @@ function normalizeExchangeRates(rates: ExchangeRates | undefined, displayCurrenc
   };
 }
 
+function currencyRateEntries(exchangeRates: ExchangeRates, created = nowIso()): CurrencyRateEntry[] {
+  return Object.keys(exchangeRates.rates).flatMap((fromCode, index) => {
+    const fromCurrency = fromCode as CurrencyCode;
+    return Object.keys(exchangeRates.rates).map((toCode, nestedIndex) => {
+      const toCurrency = toCode as CurrencyCode;
+      const quote = getConversionQuote(fromCurrency, toCurrency, exchangeRates);
+      return {
+        id: index * 100 + nestedIndex + 1,
+        fromCurrency,
+        toCurrency,
+        rate: Number(quote.rate.toFixed(8)),
+        date: quote.date,
+        source: quote.source,
+        createdAt: created
+      };
+    });
+  });
+}
+
 function normalizeTransaction(transaction: Transaction): Transaction {
   const raw = { ...transaction };
+  const rawRecord = raw as Transaction & Record<string, unknown>;
   delete raw.category;
   delete raw.converted_amount;
   delete raw.display_currency;
   const type = (raw.kind ?? raw.type ?? "expense") as TransactionType;
+  const originalCurrency = (raw.originalCurrency ?? rawRecord.original_currency ?? raw.currency ?? DEFAULT_CURRENCY) as CurrencyCode;
+  const originalAmount = roundMoney(
+    numberValue(raw.originalAmount ?? (rawRecord.original_amount as string | number | null | undefined) ?? raw.amount)
+  );
+  const baseCurrency = (raw.baseCurrency ?? rawRecord.base_currency ?? raw.display_currency ?? DEFAULT_CURRENCY) as CurrencyCode;
+  const quote = getConversionQuote(originalCurrency, baseCurrency, createFallbackRates());
+  const exchangeRate = numberValue(raw.exchangeRate ?? (rawRecord.exchange_rate as string | number | null | undefined) ?? quote.rate) || 1;
+  const baseAmount = roundMoney(
+    numberValue(raw.baseAmount ?? (rawRecord.base_amount as string | number | null | undefined) ?? originalAmount * exchangeRate)
+  );
   return {
     ...raw,
     type,
     kind: type,
-    amount: roundMoney(numberValue(raw.amount)),
-    currency: (raw.currency ?? DEFAULT_CURRENCY) as CurrencyCode,
+    amount: originalAmount,
+    currency: originalCurrency,
+    originalAmount,
+    originalCurrency,
+    baseAmount,
+    baseCurrency,
+    exchangeRate,
+    exchangeRateDate: (raw.exchangeRateDate ?? rawRecord.exchange_rate_date ?? null) as string | null,
+    exchangeRateSource: (raw.exchangeRateSource ?? rawRecord.exchange_rate_source ?? quote.source) as Transaction["exchangeRateSource"],
     category_id: type === "transfer" ? null : raw.category_id ?? null,
     account_id: raw.account_id ?? null,
     target_account_id: raw.target_account_id ?? null,
@@ -133,6 +173,7 @@ function normalizeState(state: LocalData): LocalData {
   };
   const displayCurrency = (profile.display_currency ?? state.exchangeRates?.display_currency ?? DEFAULT_CURRENCY) as CurrencyCode;
   profile.display_currency = displayCurrency;
+  const exchangeRates = normalizeExchangeRates(state.exchangeRates, displayCurrency);
   const accounts = (state.accounts?.length ? state.accounts : empty.accounts).map((account) => ({
     ...account,
     currency: (account.currency ?? displayCurrency) as CurrencyCode,
@@ -140,6 +181,27 @@ function normalizeState(state: LocalData): LocalData {
     is_active: account.is_active ?? true,
     updated_at: account.updated_at ?? account.created_at ?? nowIso()
   }));
+  const currentCategories = (state.categories ?? []).filter((category) => category.type === "income" || category.type === "expense");
+  let categoryIdCursor = Math.max(state.nextId ?? 100, ...currentCategories.map((category) => Number(category.id) || 0));
+  const defaultCategories = createDefaultCategories(profile.id);
+  const missingCategories = defaultCategories
+    .filter(
+      (defaultCategory) =>
+        !currentCategories.some(
+          (category) => category.type === defaultCategory.type && category.name.toLowerCase() === defaultCategory.name.toLowerCase()
+        )
+    )
+    .map((category) => ({ ...category, id: (categoryIdCursor += 1), user_id: profile.id }));
+  const categories = [...currentCategories, ...missingCategories];
+  const transactions = (state.transactions ?? []).map(normalizeTransaction).map((transaction) => {
+    if (transaction.type === "transfer" || transaction.category_id) return transaction;
+    const category = suggestCategory(
+      [transaction.title, transaction.description, transaction.raw_description].filter(Boolean).join(" "),
+      categories,
+      transaction.type
+    );
+    return category ? { ...transaction, category_id: category.id } : transaction;
+  });
 
   return {
     ...empty,
@@ -147,8 +209,8 @@ function normalizeState(state: LocalData): LocalData {
     profile,
     accounts,
     tasks: state.tasks ?? [],
-    categories: (state.categories ?? []).filter((category) => category.type === "income" || category.type === "expense"),
-    transactions: (state.transactions ?? []).map(normalizeTransaction),
+    categories,
+    transactions,
     goals: state.goals ?? [],
     debts: state.debts ?? [],
     subscriptions: state.subscriptions ?? [],
@@ -178,11 +240,12 @@ function normalizeState(state: LocalData): LocalData {
         read_only_confirmed: Boolean(rawAccount.read_only_confirmed)
       };
     }),
-    exchangeRates: normalizeExchangeRates(state.exchangeRates, displayCurrency),
+    exchangeRates,
     bankImports: state.bankImports ?? [],
     bankTransactions: state.bankTransactions ?? [],
     netWorthSnapshots: state.netWorthSnapshots ?? [],
-    nextId: state.nextId ?? 100
+    currencyRates: state.currencyRates?.length ? state.currencyRates : currencyRateEntries(exchangeRates),
+    nextId: Math.max(state.nextId ?? 100, categoryIdCursor)
   };
 }
 
@@ -213,11 +276,15 @@ function displayCurrency(state: LocalData): CurrencyCode {
 }
 
 function amountInDisplayCurrency(transaction: Transaction, state: LocalData) {
+  const currentCurrency = displayCurrency(state);
+  if (transaction.baseCurrency === currentCurrency && transaction.baseAmount != null) {
+    return roundMoney(numberValue(transaction.baseAmount));
+  }
   return roundMoney(
     convertCurrency(
-      numberValue(transaction.amount),
-      transaction.currency ?? DEFAULT_CURRENCY,
-      displayCurrency(state),
+      numberValue(transaction.originalAmount ?? transaction.amount),
+      transaction.originalCurrency ?? transaction.currency ?? DEFAULT_CURRENCY,
+      currentCurrency,
       state.exchangeRates
     )
   );
@@ -229,16 +296,45 @@ function transactionAmount(transaction: Transaction) {
 
 function recalculateAccountBalances(state: LocalData) {
   const balances = new Map<number, number>();
-  state.accounts.forEach((account) => balances.set(account.id, 0));
+  const accountHasTransactions = new Set<number>();
+  const amountForAccount = (transaction: Transaction, accountId: number) => {
+    const account = state.accounts.find((item) => item.id === accountId);
+    const accountCurrency = account?.currency ?? transaction.currency ?? DEFAULT_CURRENCY;
+    return roundMoney(
+      convertCurrency(
+        transactionAmount(transaction),
+        transaction.originalCurrency ?? transaction.currency ?? DEFAULT_CURRENCY,
+        accountCurrency,
+        state.exchangeRates
+      )
+    );
+  };
+  state.transactions.forEach((transaction) => {
+    if (transaction.account_id) accountHasTransactions.add(transaction.account_id);
+    if (transaction.target_account_id) accountHasTransactions.add(transaction.target_account_id);
+  });
+  state.accounts.forEach((account) => balances.set(account.id, accountHasTransactions.has(account.id) ? 0 : roundMoney(numberValue(account.balance))));
   const countedTransfers = new Set<string>();
+  const statementBalances = new Map<number, { balance: number; date: string }>();
 
   state.transactions.forEach((transaction) => {
-    const amount = transactionAmount(transaction);
+    const balanceMatch = transaction.raw_description?.match(/(?:^|\|\s*)balance:([-+]?\d+(?:\.\d+)?)/);
+    if (transaction.account_id && balanceMatch) {
+      const balanceAfter = Number(balanceMatch[1]);
+      const previous = statementBalances.get(transaction.account_id);
+      const date = transaction.date || transaction.created_at;
+      if (Number.isFinite(balanceAfter) && (!previous || date >= previous.date)) {
+        statementBalances.set(transaction.account_id, { balance: roundMoney(balanceAfter), date });
+      }
+    }
+
     if (transaction.type === "income" && transaction.account_id) {
+      const amount = amountForAccount(transaction, transaction.account_id);
       balances.set(transaction.account_id, roundMoney((balances.get(transaction.account_id) ?? 0) + amount));
       return;
     }
     if (transaction.type === "expense" && transaction.account_id) {
+      const amount = amountForAccount(transaction, transaction.account_id);
       balances.set(transaction.account_id, roundMoney((balances.get(transaction.account_id) ?? 0) - amount));
       return;
     }
@@ -247,9 +343,11 @@ function recalculateAccountBalances(state: LocalData) {
       if (countedTransfers.has(groupKey)) return;
       countedTransfers.add(groupKey);
       if (transaction.account_id) {
+        const amount = amountForAccount(transaction, transaction.account_id);
         balances.set(transaction.account_id, roundMoney((balances.get(transaction.account_id) ?? 0) - amount));
       }
       if (transaction.target_account_id) {
+        const amount = amountForAccount(transaction, transaction.target_account_id);
         balances.set(transaction.target_account_id, roundMoney((balances.get(transaction.target_account_id) ?? 0) + amount));
       }
     }
@@ -257,7 +355,7 @@ function recalculateAccountBalances(state: LocalData) {
 
   state.accounts = state.accounts.map((account) => ({
     ...account,
-    balance: balances.get(account.id) ?? 0,
+    balance: statementBalances.get(account.id)?.balance ?? balances.get(account.id) ?? 0,
     updated_at: nowIso()
   }));
 }
@@ -330,7 +428,7 @@ function categoryAmounts(
         ({
           category_id: transaction.category_id ?? null,
           category_name: category?.name ?? "__uncategorized__",
-          color: category?.color ?? "#737373",
+          color: category ? categoryDisplayColor(category) : "#71717a",
           amount: 0,
           currency
         } satisfies CategoryAmount);
@@ -353,6 +451,20 @@ function dailyExpenses(transactions: Transaction[], start: Date, today: Date, st
     cursor.setDate(cursor.getDate() + 1);
   }
   return points;
+}
+
+function expensePoints(transactions: Transaction[], state: LocalData): DailyExpensePoint[] {
+  const currency = displayCurrency(state);
+  const grouped = new Map<string, number>();
+  transactions
+    .filter((transaction) => transaction.type === "expense")
+    .forEach((transaction) => {
+      const day = transaction.date.slice(0, 10);
+      grouped.set(day, roundMoney((grouped.get(day) ?? 0) + amountInDisplayCurrency(transaction, state)));
+    });
+  return Array.from(grouped.entries())
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([date, amount]) => ({ date, amount, currency }));
 }
 
 function monthlyCashflow(transactions: Transaction[], state: LocalData): MonthlyCashflowPoint[] {
@@ -660,13 +772,15 @@ export const storage = {
       const state = await ensureState();
       return {
         displayCurrency: displayCurrency(state),
-        exchangeRates: state.exchangeRates
+        exchangeRates: state.exchangeRates,
+        currencyRates: state.currencyRates
       };
     },
     async setDisplayCurrency(currency: CurrencyCode) {
       return mutateState((state) => {
         state.profile.display_currency = currency;
         state.exchangeRates = normalizeExchangeRates(state.exchangeRates, currency);
+        state.currencyRates = currencyRateEntries(state.exchangeRates);
         return {
           displayCurrency: currency,
           exchangeRates: state.exchangeRates
@@ -678,6 +792,7 @@ export const storage = {
       return mutateState((state) => {
         const currency = displayCurrency(state);
         state.exchangeRates = normalizeExchangeRates(rates, currency);
+        state.currencyRates = currencyRateEntries(state.exchangeRates);
         return {
           displayCurrency: currency,
           exchangeRates: state.exchangeRates
@@ -1019,20 +1134,18 @@ export const storage = {
   dashboard: {
     async summary(): Promise<DashboardSummary> {
       const state = await ensureState();
-      const { start, end, today } = monthBounds();
-      const monthTransactions = state.transactions.filter((transaction) => inRange(transaction.date, start, end));
       const income = roundMoney(
-        monthTransactions
+        state.transactions
           .filter((transaction) => transaction.type === "income")
           .reduce((sum, item) => sum + amountInDisplayCurrency(item, state), 0)
       );
       const expense = roundMoney(
-        monthTransactions
+        state.transactions
           .filter((transaction) => transaction.type === "expense")
           .reduce((sum, item) => sum + amountInDisplayCurrency(item, state), 0)
       );
       const transfers = roundMoney(
-        monthTransactions
+        state.transactions
           .filter((transaction) => transaction.type === "transfer")
           .reduce((sum, item) => sum + amountInDisplayCurrency(item, state), 0)
       );
@@ -1051,8 +1164,8 @@ export const storage = {
         balance_current_month: roundMoney(income - expense),
         total_transfers_current_month: transfers,
         total_net_worth: netWorthSummary(state).total_net_worth,
-        expense_by_category: categoryAmounts(monthTransactions, state.categories, "expense", state),
-        income_by_category: categoryAmounts(monthTransactions, state.categories, "income", state),
+        expense_by_category: categoryAmounts(state.transactions, state.categories, "expense", state),
+        income_by_category: categoryAmounts(state.transactions, state.categories, "income", state),
         upcoming_tasks: activeTasks
           .filter((task) => task.due_date && new Date(task.due_date) >= now && new Date(task.due_date) <= week)
           .slice(0, 8),
@@ -1062,7 +1175,7 @@ export const storage = {
         upcoming_subscriptions: state.subscriptions
           .filter((subscription) => subscription.is_active && new Date(subscription.next_payment_date) <= monthAhead)
           .slice(0, 8),
-        daily_expenses_chart: dailyExpenses(monthTransactions, start, today, state),
+        daily_expenses_chart: expensePoints(state.transactions, state),
         monthly_cashflow_chart: monthlyCashflow(state.transactions, state)
       };
     }
@@ -1154,6 +1267,10 @@ export const storage = {
       date: string;
     }) {
       return mutateState((state) => {
+        const originalCurrency = body.currency ?? displayCurrency(state);
+        const baseCurrency = displayCurrency(state);
+        const quote = getConversionQuote(originalCurrency, baseCurrency, state.exchangeRates);
+        const originalAmount = transactionAmount({ amount: body.amount } as Transaction);
         const transaction: Transaction = {
           id: nextId(state),
           user_id: state.profile.id,
@@ -1161,8 +1278,15 @@ export const storage = {
           kind: body.type,
           account_id: body.account_id ?? state.accounts.find((account) => account.is_active)?.id ?? null,
           target_account_id: body.type === "transfer" ? body.target_account_id ?? null : null,
-          amount: transactionAmount({ amount: body.amount } as Transaction),
-          currency: body.currency ?? displayCurrency(state),
+          amount: originalAmount,
+          currency: originalCurrency,
+          originalAmount,
+          originalCurrency,
+          baseAmount: roundMoney(originalAmount * quote.rate),
+          baseCurrency,
+          exchangeRate: quote.rate,
+          exchangeRateDate: quote.date,
+          exchangeRateSource: quote.source,
           category_id: body.type === "transfer" ? null : body.category_id ?? null,
           title: body.title,
           description: body.description ?? null,
@@ -1188,7 +1312,33 @@ export const storage = {
         delete rawBody.category;
         delete rawBody.converted_amount;
         delete rawBody.display_currency;
-        state.transactions[index] = normalizeTransaction({ ...state.transactions[index], ...rawBody });
+        const merged = { ...state.transactions[index], ...rawBody };
+        if (rawBody.amount != null || rawBody.currency != null) {
+          const originalCurrency = rawBody.currency ?? merged.currency ?? displayCurrency(state);
+          const originalAmount = transactionAmount({ amount: rawBody.amount ?? merged.amount } as Transaction);
+          const baseCurrency = displayCurrency(state);
+          const quote = getConversionQuote(originalCurrency, baseCurrency, state.exchangeRates);
+          merged.amount = originalAmount;
+          merged.currency = originalCurrency;
+          merged.originalAmount = originalAmount;
+          merged.originalCurrency = originalCurrency;
+          merged.baseAmount = roundMoney(originalAmount * quote.rate);
+          merged.baseCurrency = baseCurrency;
+          merged.exchangeRate = quote.rate;
+          merged.exchangeRateDate = quote.date;
+          merged.exchangeRateSource = quote.source;
+        }
+        if (rawBody.type) {
+          merged.kind = rawBody.type;
+          if (rawBody.type === "transfer") {
+            merged.category_id = null;
+          } else {
+            merged.target_account_id = null;
+            merged.transfer_group_id = null;
+            merged.linked_transaction_id = null;
+          }
+        }
+        state.transactions[index] = normalizeTransaction({ ...merged, updated_at: nowIso() });
         recalculateAccountBalances(state);
         return withCategory(state.transactions[index], state.categories, state);
       });
@@ -1224,6 +1374,31 @@ export const storage = {
           created_at: created
         };
         const bankRows: BankTransaction[] = [];
+        const categoryKey = (name: string, type: TransactionType) => `${type}:${name.trim().toLowerCase().replace(/ё/g, "е")}`;
+        const categoryIds = new Map(
+          state.categories.map((category) => [categoryKey(category.name, category.type), category.id])
+        );
+        const ensureImportCategory = (name: string, type: TransactionType) => {
+          if (type === "transfer") return null;
+          const cleanName = name.trim() || "Без категории";
+          const key = categoryKey(cleanName, type);
+          const existingId = categoryIds.get(key);
+          if (existingId) return existingId;
+          const now = nowIso();
+          const category: Category = {
+            id: nextId(state),
+            user_id: state.profile.id,
+            name: cleanName,
+            type,
+            color: categoryDisplayColor({ name: cleanName, type, color: "" }),
+            icon: "wallet",
+            created_at: now,
+            updated_at: now
+          };
+          state.categories.push(category);
+          categoryIds.set(key, category.id);
+          return category.id;
+        };
 
         input.rows.forEach((row) => {
           let transactionId: number | null = null;
@@ -1238,23 +1413,43 @@ export const storage = {
             status = "error";
             errorMessage = row.error ?? "Parse error";
           } else {
-            const amount = Math.abs(roundMoney(row.amount));
+            const amount = Math.abs(roundMoney(row.originalAmount ?? row.amount));
+            const rowBaseCurrency = row.baseCurrency ?? displayCurrency(state);
+            const quote = getConversionQuote(row.currency, rowBaseCurrency, state.exchangeRates);
+            const exchangeRate = numberValue(row.exchangeRate ?? quote.rate) || 1;
+            const baseAmount = roundMoney(numberValue(row.baseAmount ?? amount * exchangeRate));
             const transferGroupId = row.kind === "transfer" ? `transfer-${importRecord.id}-${nextId(state)}` : null;
             const matched = row.transferMatchId
               ? state.transactions.find((transaction) => transaction.id === row.transferMatchId)
               : null;
-            let sourceAccountId: number | null = input.accountId;
+            const rowAccountId = row.kind === "transfer" ? row.accountId ?? null : row.accountId ?? input.accountId;
+            const importedCategoryName = row.categoryName?.trim() || "Без категории";
+            const importedDescription = row.description?.trim() || null;
+            const importedTitle = importedCategoryName || importedDescription || input.bankName;
+            const categoryId = row.kind === "transfer" ? null : row.categoryId ?? ensureImportCategory(importedCategoryName, row.kind);
+            let sourceAccountId: number | null = rowAccountId;
             let targetAccountId: number | null = null;
 
             if (row.kind === "transfer") {
               if (row.amount < 0) {
-                sourceAccountId = input.accountId;
+                sourceAccountId = rowAccountId;
                 targetAccountId = row.targetAccountId ?? matched?.account_id ?? null;
               } else {
                 sourceAccountId = row.targetAccountId ?? matched?.account_id ?? null;
-                targetAccountId = input.accountId;
+                targetAccountId = rowAccountId;
               }
             }
+            const rawMetadata = [
+              row.rawDescription || row.description,
+              row.mcc ? `MCC${row.mcc}` : null,
+              row.operationCode ? `code:${row.operationCode}` : null,
+              row.balanceAfter != null ? `balance:${row.balanceAfter}` : null,
+              `fx:${row.currency}->${rowBaseCurrency}@${exchangeRate}`,
+              `fxSource:${row.exchangeRateSource ?? quote.source}`,
+              row.confidence != null ? `confidence:${row.confidence}` : null
+            ]
+              .filter(Boolean)
+              .join(" | ");
 
             const transaction: Transaction = {
               id: nextId(state),
@@ -1265,15 +1460,22 @@ export const storage = {
               target_account_id: row.kind === "transfer" ? targetAccountId : null,
               amount,
               currency: row.currency,
-              category_id: row.kind === "transfer" ? null : row.categoryId ?? null,
-              title: row.description || input.bankName,
-              description: row.operationType || null,
+              originalAmount: amount,
+              originalCurrency: row.currency,
+              baseAmount,
+              baseCurrency: rowBaseCurrency,
+              exchangeRate,
+              exchangeRateDate: row.exchangeRateDate ?? quote.date,
+              exchangeRateSource: row.exchangeRateSource ?? quote.source,
+              category_id: categoryId,
+              title: importedTitle,
+              description: importedDescription,
               date: row.date,
               source: "bank_import",
               external_id: `${input.bankName}:${input.fileHash}:${row.id}`,
               transfer_group_id: transferGroupId,
               linked_transaction_id: matched?.id ?? null,
-              raw_description: row.rawDescription || row.description,
+              raw_description: rawMetadata,
               created_at: created,
               updated_at: created
             };
@@ -1310,7 +1512,7 @@ export const storage = {
           bankRows.push({
             id: nextId(state),
             import_id: importRecord.id,
-            account_id: input.accountId,
+            account_id: row.kind === "transfer" ? row.accountId ?? null : row.accountId ?? input.accountId,
             transaction_id: transactionId,
             raw_date: row.rawDate,
             raw_amount: row.rawAmount,

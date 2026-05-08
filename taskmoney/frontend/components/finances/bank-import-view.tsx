@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { ChangeEvent, useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowLeft, Check, FileUp, RefreshCcw } from "lucide-react";
+import { ArrowLeft, Check, Download, FileUp, RefreshCcw, Upload } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -10,57 +10,78 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import {
-  bankPresets,
-  buildPreview,
-  inferColumnMapping,
-  parseBankFile,
-  summarizePreview
-} from "@/lib/bank-import/parser";
-import type { BankColumnKey, ColumnMapping, ParsedBankRow, RawBankRow } from "@/lib/bank-import/types";
+import { buildPreview, parseBankFile, summarizePreview } from "@/lib/bank-import/parser";
+import type { ExcelBlockDiagnostic, ParsedBankRow, RawBankRow } from "@/lib/bank-import/types";
 import { api } from "@/lib/api";
+import { BASE_CURRENCIES } from "@/lib/currency";
 import { useI18n } from "@/lib/i18n";
-import type { Account, BankPreset, Category, TransactionType } from "@/lib/types";
+import { storage } from "@/lib/storage";
+import type { Account, Category, CurrencyCode, ExchangeRates } from "@/lib/types";
 import { formatMoney } from "@/lib/utils";
 
-const columnKeys: BankColumnKey[] = ["date", "amount", "currency", "description", "operationType", "category"];
-const presetIds: BankPreset[] = ["tinkoff", "sber", "alfa", "generic"];
+const DEFAULT_IMPORT_ACCOUNT_NAME = "Основной счёт";
 
 function statusBadge(row: ParsedBankRow, t: ReturnType<typeof useI18n>["t"]) {
   if (row.status === "duplicate") return <Badge variant="outline">{t.finances.duplicates}</Badge>;
-  if (row.status === "error") return <Badge variant="danger">{t.finances.importErrors}</Badge>;
-  if (row.status === "transfer_detected") return <Badge variant="secondary">{t.finances.possibleTransfers}</Badge>;
+  if (row.status === "error") return <Badge variant="warning">{t.finances.invalidRow}</Badge>;
   if (row.status === "needs_review") return <Badge variant="warning">{t.finances.requiresReview}</Badge>;
-  return <Badge variant={row.kind === "income" ? "success" : row.kind === "transfer" ? "secondary" : "danger"}>{t.finances.willImport}</Badge>;
+  return <Badge variant="secondary">{t.finances.willImport}</Badge>;
+}
+
+function kindBadge(row: ParsedBankRow, t: ReturnType<typeof useI18n>["t"]) {
+  const variant = row.kind === "income" ? "success" : row.kind === "expense" ? "danger" : "transfer";
+  return <Badge variant={variant}>{t.labels.transactionType[row.kind]}</Badge>;
+}
+
+function diagnosticFormatLabel(format: ExcelBlockDiagnostic["format"], t: ReturnType<typeof useI18n>["t"]) {
+  if (format === "4_no_currency") return t.importPage.format4NoCurrency;
+  if (format === "5_with_currency") return t.importPage.format5WithCurrency;
+  return t.importPage.transferBlockFound;
 }
 
 export function BankImportView() {
   const { moneyLocale, t } = useI18n();
-  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [importType, setImportType] = useState<"backup" | "excel">("excel");
+  const [account, setAccount] = useState<Account | null>(null);
   const [categories, setCategories] = useState<Category[]>([]);
   const [transactions, setTransactions] = useState<Awaited<ReturnType<typeof api.transactions.list>>>([]);
-  const [preset, setPreset] = useState<BankPreset>("tinkoff");
-  const [accountId, setAccountId] = useState("");
   const [fileName, setFileName] = useState("");
   const [fileHash, setFileHash] = useState("");
-  const [headers, setHeaders] = useState<string[]>([]);
   const [rawRows, setRawRows] = useState<RawBankRow[]>([]);
-  const [mapping, setMapping] = useState<ColumnMapping>({});
   const [preview, setPreview] = useState<ParsedBankRow[]>([]);
+  const [diagnostics, setDiagnostics] = useState<ExcelBlockDiagnostic[]>([]);
+  const [defaultImportCurrency, setDefaultImportCurrency] = useState<CurrencyCode>("RUB");
+  const [baseCurrency, setBaseCurrency] = useState<CurrencyCode>("RUB");
+  const [exchangeRates, setExchangeRates] = useState<ExchangeRates | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [treatUsdtAsUsd, setTreatUsdtAsUsd] = useState(true);
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [alreadyImported, setAlreadyImported] = useState(false);
 
   const loadData = useCallback(async () => {
-    const [nextAccounts, nextCategories, nextTransactions] = await Promise.all([
+    const [nextAccounts, nextCategories, nextTransactions, currencySettings] = await Promise.all([
       api.accounts.list(),
       api.categories.list("all"),
-      api.transactions.list("all")
+      api.transactions.list("all"),
+      api.currency.settings()
     ]);
-    setAccounts(nextAccounts);
+    let importAccount = nextAccounts.find((item) => item.name === DEFAULT_IMPORT_ACCOUNT_NAME) ?? null;
+    if (!importAccount) {
+      importAccount = await api.accounts.create({
+        name: DEFAULT_IMPORT_ACCOUNT_NAME,
+        type: "manual",
+        institution: "TaskMoney",
+        currency: currencySettings.displayCurrency,
+        balance: 0
+      });
+    }
+    setAccount(importAccount);
     setCategories(nextCategories);
     setTransactions(nextTransactions);
-    setAccountId((current) => current || String(nextAccounts[0]?.id ?? ""));
+    setBaseCurrency(currencySettings.displayCurrency);
+    setDefaultImportCurrency((current) => current || currencySettings.displayCurrency);
+    setExchangeRates(currencySettings.exchangeRates);
   }, []);
 
   useEffect(() => {
@@ -68,15 +89,24 @@ export function BankImportView() {
   }, [loadData, t.finances.loadError]);
 
   useEffect(() => {
-    const account = accounts.find((item) => String(item.id) === accountId);
-    if (!account || !rawRows.length) {
+    if (!account || !rawRows.length || !exchangeRates) {
       setPreview([]);
       return;
     }
-    setPreview(buildPreview({ rows: rawRows, mapping, account, categories, existingTransactions: transactions }));
-  }, [accountId, accounts, categories, mapping, rawRows, transactions]);
+    setPreview(
+      buildPreview({
+        rows: rawRows,
+        account,
+        categories,
+        existingTransactions: transactions,
+        defaultCurrency: defaultImportCurrency,
+        baseCurrency,
+        exchangeRates,
+        treatUsdtAsUsd
+      })
+    );
+  }, [account, baseCurrency, categories, defaultImportCurrency, exchangeRates, rawRows, transactions, treatUsdtAsUsd]);
 
-  const selectedAccount = accounts.find((account) => String(account.id) === accountId);
   const summary = useMemo(() => summarizePreview(preview), [preview]);
 
   async function loadFile(event: ChangeEvent<HTMLInputElement>) {
@@ -86,32 +116,41 @@ export function BankImportView() {
     setStatus("");
     try {
       const parsed = await parseBankFile(file);
-      const nextMapping = inferColumnMapping(parsed.headers, bankPresets[preset]);
       setFileName(file.name);
       setFileHash(parsed.hash);
-      setHeaders(parsed.headers);
       setRawRows(parsed.rows);
-      setMapping(nextMapping);
+      setDiagnostics(parsed.diagnostics);
       setAlreadyImported(await api.bankImports.hasFileHash(parsed.hash));
+      if (!parsed.rows.length) setStatus(t.importPage.noExcelRows);
     } catch (error) {
       setStatus(error instanceof Error ? error.message : t.finances.loadError);
+      setRawRows([]);
+      setPreview([]);
+      setDiagnostics([]);
+      setFileName("");
+      setFileHash("");
     } finally {
       setBusy(false);
     }
   }
 
-  function updateRow(id: string, patch: Partial<ParsedBankRow>) {
-    setPreview((current) => current.map((row) => (row.id === id ? { ...row, ...patch } : row)));
+  async function changeBaseCurrency(nextCurrency: CurrencyCode) {
+    setBaseCurrency(nextCurrency);
+    await api.currency.setDisplayCurrency(nextCurrency);
   }
 
   async function confirmImport() {
-    if (!selectedAccount || !fileName || !fileHash) return;
+    if (!account || !fileName || !fileHash || !preview.length) return;
+    if (preview.some((row) => row.status === "needs_review")) {
+      setStatus(t.finances.missingRate);
+      return;
+    }
     setBusy(true);
     setStatus("");
     try {
       const result = await api.bankImports.commit({
-        bankName: bankPresets[preset].label,
-        accountId: selectedAccount.id,
+        bankName: "Excel",
+        accountId: account.id,
         fileName,
         fileHash,
         rows: preview,
@@ -119,14 +158,44 @@ export function BankImportView() {
         existingTransactions: transactions
       });
       setStatus(
-        `${t.finances.importSummary}: ${t.finances.imported} ${result.imported}, ${t.finances.skippedDuplicates} ${result.skippedDuplicates}, ${t.finances.possibleTransfers} ${result.detectedTransfers}, ${t.finances.importErrors} ${result.errors}`
+        `${t.finances.importSummary}: ${t.finances.imported} ${result.imported}, ${t.finances.skippedDuplicates} ${result.skippedDuplicates}, ${t.finances.importErrors} ${result.errors}`
       );
       setRawRows([]);
       setPreview([]);
+      setDiagnostics([]);
       setFileName("");
+      setFileHash("");
       await loadData();
     } catch (error) {
       setStatus(error instanceof Error ? error.message : t.finances.loadError);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function exportBackup() {
+    if (!window.confirm(t.controls.sensitiveExportWarning)) return;
+    const json = await storage.exportJson();
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `taskmoney-${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function importBackup(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setBusy(true);
+    setStatus("");
+    try {
+      await storage.importJson(await file.text());
+      setStatus(t.importPage.backupImported);
+      window.location.reload();
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : t.controls.actionFailed);
     } finally {
       setBusy(false);
     }
@@ -142,221 +211,275 @@ export function BankImportView() {
               {t.nav.finances}
             </Link>
           </Button>
-          <h1 className="text-2xl font-semibold tracking-normal">{t.finances.bankImport}</h1>
-          <p className="mt-1 text-sm text-muted-foreground">{t.finances.privacyNote}</p>
+          <h1 className="text-2xl font-semibold tracking-normal">{t.importPage.title}</h1>
+          <p className="mt-1 text-sm text-muted-foreground">{t.importPage.subtitle}</p>
         </div>
-        <Button disabled={!preview.length || busy} onClick={confirmImport}>
-          <Check className="h-4 w-4" />
-          {t.finances.confirmImport}
-        </Button>
+        {importType === "excel" ? (
+          <Button disabled={!preview.length || busy || preview.every((row) => row.status === "error" || row.status === "duplicate")} onClick={confirmImport}>
+            <Check className="h-4 w-4" />
+            {t.finances.confirmImport}
+          </Button>
+        ) : null}
       </div>
 
       <Card>
         <CardHeader>
-          <CardTitle>{t.finances.statement}</CardTitle>
+          <CardTitle>{t.importPage.importType}</CardTitle>
         </CardHeader>
-        <CardContent className="grid gap-4 lg:grid-cols-[180px_1fr_1fr] lg:items-end">
-          <div className="space-y-2">
-            <Label>{t.finances.chooseBank}</Label>
-            <select
-              className="h-10 w-full rounded-md border bg-background px-3 text-sm"
-              value={preset}
-              onChange={(event) => {
-                const next = event.target.value as BankPreset;
-                setPreset(next);
-                if (headers.length) setMapping(inferColumnMapping(headers, bankPresets[next]));
-              }}
-            >
-              {presetIds.map((id) => (
-                <option key={id} value={id}>
-                  {bankPresets[id].label}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="space-y-2">
-            <Label>{t.finances.chooseAccount}</Label>
-            <select
-              className="h-10 w-full rounded-md border bg-background px-3 text-sm"
-              value={accountId}
-              onChange={(event) => setAccountId(event.target.value)}
-            >
-              {accounts.map((account) => (
-                <option key={account.id} value={account.id}>
-                  {account.name} · {account.currency}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="space-y-2">
-            <Label>{t.finances.uploadStatement}</Label>
-            <Input type="file" accept=".csv,.xlsx,.xls" disabled={busy} onChange={loadFile} />
-          </div>
+        <CardContent className="flex flex-wrap gap-2">
+          <Button variant={importType === "backup" ? "default" : "outline"} onClick={() => setImportType("backup")}>
+            {t.importPage.backupJson}
+          </Button>
+          <Button variant={importType === "excel" ? "default" : "outline"} onClick={() => setImportType("excel")}>
+            {t.importPage.excelTransactions}
+          </Button>
         </CardContent>
       </Card>
 
-      {alreadyImported ? (
-        <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-700 dark:text-amber-300">
-          {t.finances.fileAlreadyImported}
-        </p>
-      ) : null}
-      {status ? <p className="rounded-md border bg-card px-3 py-2 text-sm text-muted-foreground">{status}</p> : null}
-
-      {headers.length ? (
+      {importType === "backup" ? (
         <Card>
           <CardHeader>
-            <CardTitle>{t.finances.mapping}</CardTitle>
+            <CardTitle>{t.importPage.backupJson}</CardTitle>
           </CardHeader>
-          <CardContent className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-            {columnKeys.map((key) => (
-              <div key={key} className="space-y-2">
-                <Label>{key}</Label>
-                <select
-                  className="h-10 w-full rounded-md border bg-background px-3 text-sm"
-                  value={mapping[key] ?? ""}
-                  onChange={(event) => setMapping({ ...mapping, [key]: event.target.value || undefined })}
-                >
-                  <option value="">—</option>
-                  {headers.map((header) => (
-                    <option key={header} value={header}>
-                      {header}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ))}
+          <CardContent className="space-y-4">
+            <p className="text-sm text-muted-foreground">{t.importPage.backupDescription}</p>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="outline" disabled={busy} onClick={exportBackup}>
+                <Download className="h-4 w-4" />
+                {t.controls.exportJson}
+              </Button>
+              <Label className="inline-flex h-10 cursor-pointer items-center justify-center gap-2 rounded-md border bg-background px-4 py-2 text-sm font-medium hover:bg-muted">
+                <Upload className="h-4 w-4" />
+                {t.controls.importJson}
+                <Input type="file" accept="application/json,.json" className="hidden" onChange={importBackup} />
+              </Label>
+            </div>
+            {status ? <p className="rounded-md border bg-card px-3 py-2 text-sm text-muted-foreground">{status}</p> : null}
           </CardContent>
         </Card>
-      ) : null}
+      ) : (
+        <>
+          <Card>
+            <CardHeader>
+              <CardTitle>{t.importPage.excelTransactions}</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-5">
+              <p className="max-w-3xl text-sm leading-6 text-muted-foreground">{t.importPage.excelDescription}</p>
+              <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_220px] lg:items-start">
+                <div className="space-y-2">
+                  <Label>{t.importPage.uploadExcel}</Label>
+                  <Input type="file" accept=".xlsx,.xls,.csv,text/csv" disabled={busy} onChange={loadFile} />
+                  <p className="text-xs text-muted-foreground">{t.importPage.excelOnly}</p>
+                </div>
+                <div className="space-y-2">
+                  <Label>{t.finances.defaultImportCurrency}</Label>
+                  <select
+                    className="h-10 w-full rounded-md border bg-background px-3 text-sm"
+                    value={defaultImportCurrency}
+                    onChange={(event) => setDefaultImportCurrency(event.target.value as CurrencyCode)}
+                  >
+                    {BASE_CURRENCIES.map((currency) => (
+                      <option key={currency} value={currency}>
+                        {currency}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <Button type="button" variant="outline" size="sm" onClick={() => setAdvancedOpen((current) => !current)}>
+                {advancedOpen ? t.importPage.hideAdvanced : t.importPage.showAdvanced}
+              </Button>
+              {advancedOpen ? (
+                <div className="grid gap-4 rounded-md border bg-background/60 p-4 md:grid-cols-[220px_220px_minmax(0,1fr)] md:items-end">
+                  <div className="space-y-2">
+                    <Label>{t.finances.baseCurrency}</Label>
+                    <select
+                      className="h-10 w-full rounded-md border bg-background px-3 text-sm"
+                      value={baseCurrency}
+                      onChange={(event) => changeBaseCurrency(event.target.value as CurrencyCode)}
+                    >
+                      {BASE_CURRENCIES.map((currency) => (
+                        <option key={currency} value={currency}>
+                          {currency}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <Label className="flex h-10 items-center gap-2 rounded-md border bg-card px-3 text-sm">
+                    <input
+                      type="checkbox"
+                      checked={treatUsdtAsUsd}
+                      onChange={(event) => setTreatUsdtAsUsd(event.target.checked)}
+                    />
+                    {t.finances.treatUsdtAsUsd}
+                  </Label>
+                  <p className="text-sm text-muted-foreground">{t.finances.originalCurrencyNote}</p>
+                </div>
+              ) : null}
+              {fileName ? (
+                <Badge variant="secondary">
+                  {fileName}
+                </Badge>
+              ) : null}
+            </CardContent>
+          </Card>
 
-      <section className="grid gap-4 md:grid-cols-4">
-        <Card>
-          <CardHeader><CardTitle className="text-sm text-muted-foreground">{t.finances.newOperations}</CardTitle></CardHeader>
-          <CardContent><p className="text-2xl font-semibold">{summary.willImport}</p></CardContent>
-        </Card>
-        <Card>
-          <CardHeader><CardTitle className="text-sm text-muted-foreground">{t.finances.duplicates}</CardTitle></CardHeader>
-          <CardContent><p className="text-2xl font-semibold">{summary.duplicates}</p></CardContent>
-        </Card>
-        <Card>
-          <CardHeader><CardTitle className="text-sm text-muted-foreground">{t.finances.possibleTransfers}</CardTitle></CardHeader>
-          <CardContent><p className="text-2xl font-semibold">{summary.transfers}</p></CardContent>
-        </Card>
-        <Card>
-          <CardHeader><CardTitle className="text-sm text-muted-foreground">{t.finances.importErrors}</CardTitle></CardHeader>
-          <CardContent><p className="text-2xl font-semibold">{summary.errors}</p></CardContent>
-        </Card>
-      </section>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>{t.finances.importPreview}</CardTitle>
-        </CardHeader>
-        <CardContent>
-          {!preview.length ? (
-            <p className="rounded-lg border border-dashed py-10 text-center text-sm text-muted-foreground">
-              <FileUp className="mx-auto mb-3 h-5 w-5" />
-              {t.finances.noFile}
+          {alreadyImported ? (
+            <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-700 dark:text-amber-300">
+              {t.finances.fileAlreadyImported}
             </p>
-          ) : (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>{t.finances.date}</TableHead>
-                  <TableHead>{t.finances.description}</TableHead>
-                  <TableHead>{t.finances.type}</TableHead>
-                  <TableHead>{t.finances.category}</TableHead>
-                  <TableHead>{t.finances.targetAccount}</TableHead>
-                  <TableHead>{t.finances.tableAmount}</TableHead>
-                  <TableHead>{t.finances.status}</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {preview.map((row) => (
-                  <TableRow key={row.id}>
-                    <TableCell>{row.date ?? row.rawDate}</TableCell>
-                    <TableCell>
-                      <p className="font-medium">{row.description}</p>
-                      {row.error ? <p className="mt-1 text-xs text-destructive">{row.error}</p> : null}
-                    </TableCell>
-                    <TableCell>
-                      <select
-                        className="h-9 rounded-md border bg-background px-2 text-sm"
-                        value={row.kind}
-                        onChange={(event) =>
-                          updateRow(row.id, {
-                            kind: event.target.value as TransactionType,
-                            categoryId: event.target.value === "transfer" ? null : row.categoryId,
-                            status: row.status === "duplicate" || row.status === "error" ? row.status : "will_import"
-                          })
-                        }
-                      >
-                        <option value="income">{t.labels.transactionType.income}</option>
-                        <option value="expense">{t.labels.transactionType.expense}</option>
-                        <option value="transfer">{t.labels.transactionType.transfer}</option>
-                      </select>
-                    </TableCell>
-                    <TableCell>
-                      {row.kind === "transfer" ? (
-                        <span className="text-sm text-muted-foreground">{t.finances.internalTransfer}</span>
-                      ) : (
-                        <select
-                          className="h-9 rounded-md border bg-background px-2 text-sm"
-                          value={row.categoryId ?? ""}
-                          onChange={(event) =>
-                            updateRow(row.id, { categoryId: event.target.value ? Number(event.target.value) : null })
-                          }
-                        >
-                          <option value="">{t.finances.uncategorized}</option>
-                          {categories
-                            .filter((category) => category.type === row.kind)
-                            .map((category) => (
-                              <option key={category.id} value={category.id}>
-                                {category.name}
-                              </option>
-                            ))}
-                        </select>
-                      )}
-                    </TableCell>
-                    <TableCell>
-                      {row.kind === "transfer" ? (
-                        <select
-                          className="h-9 rounded-md border bg-background px-2 text-sm"
-                          value={row.targetAccountId ?? ""}
-                          onChange={(event) =>
-                            updateRow(row.id, { targetAccountId: event.target.value ? Number(event.target.value) : null })
-                          }
-                        >
-                          <option value="">{t.finances.chooseAccount}</option>
-                          {accounts
-                            .filter((account) => account.id !== selectedAccount?.id)
-                            .map((account) => (
-                              <option key={account.id} value={account.id}>
-                                {account.name}
-                              </option>
-                            ))}
-                        </select>
-                      ) : (
-                        <span className="text-muted-foreground">—</span>
-                      )}
-                    </TableCell>
-                    <TableCell className="text-right">
-                      {formatMoney(Math.abs(row.amount), row.currency, moneyLocale)}
-                    </TableCell>
-                    <TableCell>{statusBadge(row, t)}</TableCell>
-                  </TableRow>
+          ) : null}
+          {status ? <p className="rounded-md border bg-card px-3 py-2 text-sm text-muted-foreground">{status}</p> : null}
+
+          {diagnostics.length ? (
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-sm">{t.importPage.parserDiagnostics}</CardTitle>
+              </CardHeader>
+              <CardContent className="grid gap-2 md:grid-cols-2 xl:grid-cols-3">
+                {diagnostics.map((item) => (
+                  <div
+                    key={`${item.sheetName}-${item.kind}-${item.headerRow}-${item.startCol}`}
+                    className="rounded-md border bg-background/60 p-3 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge variant={item.kind === "income" ? "success" : item.kind === "expense" ? "danger" : "transfer"}>
+                        {item.kind === "income"
+                          ? t.importPage.foundIncomeBlock
+                          : item.kind === "expense"
+                            ? t.importPage.foundExpenseBlock
+                            : t.importPage.foundTransferBlock}
+                      </Badge>
+                      <Badge variant="outline">{diagnosticFormatLabel(item.format, t)}</Badge>
+                    </div>
+                    <p className="mt-2 text-muted-foreground">
+                      {item.sheetName} · row {item.headerRow}, col {item.startCol}
+                    </p>
+                    <p className="mt-1 text-muted-foreground">
+                      {t.importPage.rowsParsed}: {item.rowsParsed} · {t.importPage.rowsSkipped}: {item.rowsSkipped} ·{" "}
+                      {t.importPage.blockErrors}: {item.errors}
+                    </p>
+                  </div>
                 ))}
-              </TableBody>
-            </Table>
-          )}
-        </CardContent>
-      </Card>
-      {busy ? (
-        <div className="flex items-center gap-2 text-sm text-muted-foreground">
-          <RefreshCcw className="h-4 w-4 animate-spin" />
-          {t.finances.loading}
-        </div>
-      ) : null}
+              </CardContent>
+            </Card>
+          ) : null}
+
+          <section className="grid gap-4 md:grid-cols-5">
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-sm text-muted-foreground">{t.importPage.foundIncome}</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-2xl font-semibold">{summary.incomeRows}</p>
+              </CardContent>
+            </Card>
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-sm text-muted-foreground">{t.importPage.foundExpenses}</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-2xl font-semibold">{summary.expenseRows}</p>
+              </CardContent>
+            </Card>
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-sm text-muted-foreground">{t.importPage.foundTransfers}</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-2xl font-semibold">{summary.transferRows}</p>
+              </CardContent>
+            </Card>
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-sm text-muted-foreground">{t.finances.importErrors}</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-2xl font-semibold">{summary.errors}</p>
+              </CardContent>
+            </Card>
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-sm text-muted-foreground">{t.importPage.categoriesToCreate}</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-2xl font-semibold">{summary.categoriesToCreate}</p>
+              </CardContent>
+            </Card>
+          </section>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>{t.importPage.preview}</CardTitle>
+            </CardHeader>
+            <CardContent>
+              {!preview.length ? (
+                <p className="rounded-lg border border-dashed py-10 text-center text-sm text-muted-foreground">
+                  <FileUp className="mx-auto mb-3 h-5 w-5" />
+                  {t.importPage.noExcelFile}
+                </p>
+              ) : (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>{t.finances.type}</TableHead>
+                      <TableHead>{t.finances.date}</TableHead>
+                      <TableHead>{t.finances.category}</TableHead>
+                      <TableHead>{t.finances.amount}</TableHead>
+                      <TableHead>{t.finances.currency}</TableHead>
+                      <TableHead>{t.finances.description}</TableHead>
+                      <TableHead>{t.finances.status}</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {preview.map((row) => (
+                      <TableRow key={row.id}>
+                        <TableCell>
+                          {kindBadge(row, t)}
+                        </TableCell>
+                        <TableCell>
+                          <p className="font-medium">{row.date ?? "—"}</p>
+                          {row.status === "error" && row.dateDiagnostic ? (
+                            <p className="mt-1 text-xs text-muted-foreground">{row.dateDiagnostic}</p>
+                          ) : null}
+                        </TableCell>
+                        <TableCell>{row.kind === "transfer" ? t.labels.transactionType.transfer : row.categoryName || t.finances.uncategorized}</TableCell>
+                        <TableCell
+                          className={
+                            row.kind === "income"
+                              ? "text-right text-emerald-600"
+                              : row.kind === "expense"
+                                ? "text-right text-rose-600"
+                                : "text-right text-[#EFBF04]"
+                          }
+                        >
+                          {row.originalAmount ? formatMoney(row.originalAmount, row.originalCurrency, moneyLocale) : row.rawAmount || "—"}
+                        </TableCell>
+                        <TableCell>{row.originalCurrency}</TableCell>
+                        <TableCell className="max-w-md">
+                          <p className="truncate">{row.description || "—"}</p>
+                        </TableCell>
+                        <TableCell>
+                          <div className="space-y-1">
+                            {statusBadge(row, t)}
+                            {row.error ? <p className="text-xs text-destructive">{row.error}</p> : null}
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              )}
+            </CardContent>
+          </Card>
+          {busy ? (
+            <div className="flex items-center gap-2 text-sm text-muted-foreground">
+              <RefreshCcw className="h-4 w-4 animate-spin" />
+              {t.finances.loading}
+            </div>
+          ) : null}
+        </>
+      )}
     </div>
   );
 }

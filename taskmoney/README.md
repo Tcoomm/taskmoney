@@ -87,6 +87,7 @@ All app data is stored locally in a SQLite database file created by the Tauri ap
 - cached exchange rates
 - bank accounts
 - bank import history and raw imported rows
+- PDF/CSV/XLSX bank statement import previews
 
 No requests are made to `http://localhost:8000`.
 
@@ -110,8 +111,14 @@ Inside the app header:
 - The currency selector changes the display currency for dashboard and finance totals.
 - `Update CBR rates` refreshes exchange rates and caches them locally.
 - `Reset local data` clears the workspace back to an empty local state.
-- `Export JSON` downloads all local data.
-- `Import JSON` restores local data from a JSON file.
+- `Import` opens the unified local import page for JSON backups and bank statements.
+
+The unified import page supports:
+
+- JSON backup export/import
+- PDF bank statements for T-Bank, Sber, Alfa, and Generic PDFs
+- CSV/XLSX bank statements through the same preview pipeline
+- duplicate detection and internal-transfer review before saving
 
 JSON backups can contain local read-only exchange API secrets. The app shows a warning before export.
 

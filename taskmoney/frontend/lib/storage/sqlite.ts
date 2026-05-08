@@ -10,6 +10,7 @@ import type {
   CryptoNetwork,
   CryptoWallet,
   CurrencyCode,
+  CurrencyRateEntry,
   Debt,
   ExchangeAccount,
   ExchangeBalanceSource,
@@ -154,7 +155,8 @@ function serializeState(data: LocalData): SqlCommand[] {
     command("DELETE FROM subscriptions"),
     command("DELETE FROM crypto_wallets"),
     command("DELETE FROM exchange_accounts"),
-    command("DELETE FROM net_worth_snapshots")
+    command("DELETE FROM net_worth_snapshots"),
+    command("DELETE FROM currency_rates")
   ];
 
   for (const account of data.accounts ?? []) {
@@ -197,8 +199,9 @@ function serializeState(data: LocalData): SqlCommand[] {
         `INSERT INTO transactions (
           id, account_id, target_account_id, kind, amount, currency, title, description,
           category_id, date, source, external_id, transfer_group_id, linked_transaction_id,
-          raw_description, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          raw_description, original_amount, original_currency, base_amount, base_currency,
+          exchange_rate, exchange_rate_date, exchange_rate_source, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           stringId(transaction.id),
           stringId(transaction.account_id),
@@ -215,6 +218,13 @@ function serializeState(data: LocalData): SqlCommand[] {
           transaction.transfer_group_id ?? null,
           stringId(transaction.linked_transaction_id),
           transaction.raw_description ?? transaction.description ?? null,
+          toNumber(transaction.originalAmount ?? transaction.amount),
+          transaction.originalCurrency ?? transaction.currency,
+          toNumber(transaction.baseAmount ?? transaction.amount),
+          transaction.baseCurrency ?? transaction.currency,
+          toNumber(transaction.exchangeRate ?? 1),
+          transaction.exchangeRateDate ?? null,
+          transaction.exchangeRateSource ?? "manual",
           created,
           updated
         ]
@@ -445,6 +455,24 @@ function serializeState(data: LocalData): SqlCommand[] {
     );
   }
 
+  for (const item of data.currencyRates ?? []) {
+    commands.push(
+      command(
+        `INSERT INTO currency_rates (id, from_currency, to_currency, rate, date, source, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [
+          stringId(item.id),
+          item.fromCurrency,
+          item.toCurrency,
+          toNumber(item.rate),
+          item.date ?? null,
+          item.source,
+          item.createdAt
+        ]
+      )
+    );
+  }
+
   commands.push(
     command(
       `INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)`,
@@ -481,13 +509,14 @@ async function deserializeState(): Promise<LocalData | null> {
     query("SELECT * FROM debts ORDER BY created_at DESC"),
     query("SELECT * FROM subscriptions ORDER BY created_at DESC")
   ]);
-  const [walletRows, exchangeRows, balanceRows, importRows, bankTransactionRows, snapshotRows] = await Promise.all([
+  const [walletRows, exchangeRows, balanceRows, importRows, bankTransactionRows, snapshotRows, currencyRateRows] = await Promise.all([
     query("SELECT * FROM crypto_wallets ORDER BY created_at DESC"),
     query("SELECT * FROM exchange_accounts ORDER BY created_at DESC"),
     query("SELECT * FROM asset_balances"),
     query("SELECT * FROM bank_imports ORDER BY created_at DESC"),
     query("SELECT * FROM bank_transactions ORDER BY created_at DESC"),
-    query("SELECT * FROM net_worth_snapshots ORDER BY date DESC")
+    query("SELECT * FROM net_worth_snapshots ORDER BY date DESC"),
+    query("SELECT * FROM currency_rates ORDER BY created_at DESC")
   ]);
 
   const profile = jsonSetting<User>(settings.profile ?? null, empty.profile);
@@ -537,6 +566,13 @@ async function deserializeState(): Promise<LocalData | null> {
     target_account_id: row.target_account_id == null ? null : toId(row.target_account_id),
     amount: toNumber(row.amount),
     currency: rowString(row, "currency", "RUB") as CurrencyCode,
+    originalAmount: row.original_amount == null ? toNumber(row.amount) : toNumber(row.original_amount),
+    originalCurrency: rowString(row, "original_currency", rowString(row, "currency", "RUB")) as CurrencyCode,
+    baseAmount: row.base_amount == null ? toNumber(row.amount) : toNumber(row.base_amount),
+    baseCurrency: rowString(row, "base_currency", rowString(row, "currency", "RUB")) as CurrencyCode,
+    exchangeRate: row.exchange_rate == null ? 1 : toNumber(row.exchange_rate),
+    exchangeRateDate: row.exchange_rate_date == null ? null : rowString(row, "exchange_rate_date"),
+    exchangeRateSource: rowString(row, "exchange_rate_source", "manual") as Transaction["exchangeRateSource"],
     category_id: row.category_id == null ? null : toId(row.category_id),
     title: rowString(row, "title"),
     description: row.description == null ? null : rowString(row, "description"),
@@ -685,6 +721,16 @@ async function deserializeState(): Promise<LocalData | null> {
     created_at: rowString(row, "created_at")
   }));
 
+  const currencyRates: CurrencyRateEntry[] = currencyRateRows.map((row) => ({
+    id: toId(row.id),
+    fromCurrency: rowString(row, "from_currency", "RUB") as CurrencyCode,
+    toCurrency: rowString(row, "to_currency", "RUB") as CurrencyCode,
+    rate: toNumber(row.rate),
+    date: row.date == null ? null : rowString(row, "date"),
+    source: rowString(row, "source", "manual") as CurrencyRateEntry["source"],
+    createdAt: rowString(row, "created_at")
+  }));
+
   return {
     ...empty,
     profile,
@@ -700,6 +746,7 @@ async function deserializeState(): Promise<LocalData | null> {
     bankImports,
     bankTransactions,
     netWorthSnapshots,
+    currencyRates,
     exchangeRates,
     nextId: Number(settings.nextId ?? 100)
   };
@@ -709,7 +756,14 @@ export const sqliteStorage: StorageBackend = {
   isAvailable: isTauriRuntime,
   async initialize() {
     if (!isTauriRuntime()) throw new Error("SQLite storage is available only inside the Tauri desktop runtime.");
-    for (const migration of SQLITE_MIGRATIONS) {
+    let currentVersion = 0;
+    try {
+      const rows = await query("SELECT value FROM settings WHERE key = ?", ["schema_version"]);
+      currentVersion = Number(rows[0]?.value ?? 0);
+    } catch {
+      currentVersion = 0;
+    }
+    for (const migration of SQLITE_MIGRATIONS.filter((item) => item.version > currentVersion)) {
       await executeScript(migration.sql);
       await execute("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)", [
         "schema_version",

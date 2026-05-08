@@ -3,12 +3,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { format } from "date-fns";
 import {
-  AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
   CalendarClock,
   CheckCircle2,
-  Repeat2,
   Wallet
 } from "lucide-react";
 import {
@@ -28,9 +26,13 @@ import { MetricCard } from "@/components/dashboard/metric-card";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { api } from "@/lib/api";
+import { categoryDisplayColor } from "@/lib/category-colors";
 import { useI18n } from "@/lib/i18n";
-import type { DashboardSummary } from "@/lib/types";
+import { getStoredSetting } from "@/lib/storage/index";
+import type { DashboardSummary, NetWorthSummary } from "@/lib/types";
 import { formatMoney, toNumber } from "@/lib/utils";
+
+const SUBSCRIPTIONS_SETTING_KEY = "taskmoney.subscriptions.enabled";
 
 function EmptyState({ label }: { label: string }) {
   return <div className="rounded-lg border border-dashed py-8 text-center text-sm text-muted-foreground">{label}</div>;
@@ -38,14 +40,19 @@ function EmptyState({ label }: { label: string }) {
 
 export function DashboardView() {
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
+  const [assetSummary, setAssetSummary] = useState<NetWorthSummary | null>(null);
+  const [subscriptionsEnabled, setSubscriptionsEnabled] = useState(false);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const { dateLocale, moneyLocale, t } = useI18n();
 
   useEffect(() => {
-    api.dashboard
-      .summary()
-      .then(setSummary)
+    Promise.all([api.dashboard.summary(), api.assets.summary(), getStoredSetting(SUBSCRIPTIONS_SETTING_KEY)])
+      .then(([nextSummary, nextAssetSummary, subscriptions]) => {
+        setSummary(nextSummary);
+        setAssetSummary(nextAssetSummary);
+        setSubscriptionsEnabled(subscriptions === "true");
+      })
       .catch(() => setError(t.dashboard.error))
       .finally(() => setLoading(false));
   }, [t.dashboard.error]);
@@ -59,18 +66,32 @@ export function DashboardView() {
     [dateLocale, summary, t.common.dateShort]
   );
 
-  const categoryPie = useMemo(
-    () =>
+  const categoryPie = useMemo(() => {
+    const items =
       summary?.expense_by_category.map((item) => ({
         name:
           item.category_name === "__uncategorized__" || item.category_name === "Без категории"
             ? t.finances.uncategorized
             : item.category_name,
         value: toNumber(item.amount),
-        color: item.color
-      })) ?? [],
-    [summary, t.finances.uncategorized]
-  );
+        color: categoryDisplayColor({
+          name: item.category_name ?? t.finances.uncategorized,
+          type: "expense",
+          color: item.color
+        })
+      })) ?? [];
+    const visible = items.slice(0, 8);
+    const rest = items.slice(8);
+    if (!rest.length) return visible;
+    return [
+      ...visible,
+      {
+        name: t.finances.uncategorizedColumn,
+        value: rest.reduce((sum, item) => sum + item.value, 0),
+        color: "#71717a"
+      }
+    ];
+  }, [summary, t.finances.uncategorized, t.finances.uncategorizedColumn]);
 
   if (loading) {
     return <div className="rounded-lg border bg-card p-6 text-sm text-muted-foreground">{t.dashboard.loading}</div>;
@@ -95,7 +116,14 @@ export function DashboardView() {
         </Badge>
       </div>
 
-      <section className="grid dashboard-grid gap-4">
+      <section className="grid dashboard-grid gap-3">
+        <MetricCard
+          title={t.dashboard.netWorth}
+          value={formatMoney(assetSummary?.total_net_worth ?? summary.total_net_worth ?? 0, displayCurrency, moneyLocale)}
+          icon={Wallet}
+          tone="default"
+          caption={t.dashboard.netWorthCaption}
+        />
         <MetricCard
           title={t.dashboard.income}
           value={formatMoney(summary.total_income_current_month, displayCurrency, moneyLocale)}
@@ -111,41 +139,19 @@ export function DashboardView() {
           caption={t.dashboard.expensesCaption}
         />
         <MetricCard
-          title={t.dashboard.balance}
-          value={formatMoney(summary.balance_current_month, displayCurrency, moneyLocale)}
-          icon={Wallet}
-          tone={toNumber(summary.balance_current_month) >= 0 ? "default" : "danger"}
-          caption={t.dashboard.balanceCaption}
-        />
-        <MetricCard
-          title={t.dashboard.netWorth}
-          value={formatMoney(summary.total_net_worth ?? 0, displayCurrency, moneyLocale)}
+          title={t.dashboard.cryptoValue}
+          value={formatMoney(assetSummary?.crypto_total ?? 0, displayCurrency, moneyLocale)}
           icon={Wallet}
           tone="default"
-          caption={t.dashboard.netWorthCaption}
-        />
-        <MetricCard
-          title={t.dashboard.transfers}
-          value={formatMoney(summary.total_transfers_current_month ?? 0, displayCurrency, moneyLocale)}
-          icon={Repeat2}
-          tone="default"
-          caption={t.dashboard.transfersCaption}
-        />
-        <MetricCard
-          title={t.dashboard.overdue}
-          value={String(summary.overdue_tasks.length)}
-          icon={AlertTriangle}
-          tone={summary.overdue_tasks.length ? "warning" : "success"}
-          caption={t.dashboard.overdueCaption}
+          caption={t.dashboard.cryptoValueCaption}
         />
       </section>
 
-      <section className="grid gap-4 xl:grid-cols-[1.35fr_0.65fr]">
-        <Card>
-          <CardHeader>
-            <CardTitle>{t.dashboard.dailyExpenses}</CardTitle>
-          </CardHeader>
-          <CardContent className="h-80">
+      <details open className="rounded-lg border bg-card">
+        <summary className="cursor-pointer px-4 py-3 text-sm font-semibold">{t.dashboard.dailyExpenses}</summary>
+        <div className="grid gap-4 border-t p-4 xl:grid-cols-[1.35fr_0.65fr]">
+        <Card className="border-0 bg-background/40 shadow-none">
+          <CardContent className="h-64 p-3">
             {dailyExpenses.length ? (
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={dailyExpenses}>
@@ -162,15 +168,21 @@ export function DashboardView() {
           </CardContent>
         </Card>
 
-        <Card>
-          <CardHeader>
-            <CardTitle>{t.dashboard.expenseCategories}</CardTitle>
-          </CardHeader>
-          <CardContent className="h-80">
+        <Card className="border-0 bg-background/40 shadow-none">
+          <CardContent className="h-64 p-3">
             {categoryPie.length ? (
               <ResponsiveContainer width="100%" height="100%">
                 <PieChart>
-                  <Pie data={categoryPie} dataKey="value" nameKey="name" innerRadius={58} outerRadius={90} paddingAngle={3}>
+                  <Pie
+                    data={categoryPie}
+                    dataKey="value"
+                    nameKey="name"
+                    innerRadius={58}
+                    outerRadius={90}
+                    paddingAngle={1}
+                    stroke="hsl(var(--card))"
+                    strokeWidth={2}
+                  >
                     {categoryPie.map((entry) => (
                       <Cell key={entry.name} fill={entry.color} />
                     ))}
@@ -183,9 +195,12 @@ export function DashboardView() {
             )}
           </CardContent>
         </Card>
-      </section>
+        </div>
+      </details>
 
-      <section className="grid gap-4 xl:grid-cols-2">
+      <details className="rounded-lg border bg-card">
+        <summary className="cursor-pointer px-4 py-3 text-sm font-semibold">{t.dashboard.moreDetails}</summary>
+      <section className="grid gap-4 border-t p-4 xl:grid-cols-2">
         <Card>
           <CardHeader className="flex flex-row items-center justify-between">
             <CardTitle>{t.dashboard.upcomingTasks}</CardTitle>
@@ -216,6 +231,7 @@ export function DashboardView() {
           </CardContent>
         </Card>
 
+        {subscriptionsEnabled ? (
         <Card>
           <CardHeader className="flex flex-row items-center justify-between">
             <CardTitle>{t.dashboard.upcomingSubscriptions}</CardTitle>
@@ -242,7 +258,9 @@ export function DashboardView() {
             )}
           </CardContent>
         </Card>
+        ) : null}
       </section>
+      </details>
     </div>
   );
 }

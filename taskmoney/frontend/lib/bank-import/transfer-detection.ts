@@ -45,7 +45,18 @@ function oppositeKinds(left: ParsedBankRow, right: Transaction) {
 }
 
 export function findPossibleTransfer(row: ParsedBankRow, existing: Transaction[], accountId: number) {
-  if (!row.date || row.kind === "transfer") return null;
+  if (!row.date) return null;
+  if (row.kind === "transfer") {
+    return (
+      existing.find(
+        (transaction) =>
+          transaction.account_id !== accountId &&
+          transaction.currency === row.currency &&
+          Math.abs(Math.abs(toNumber(transaction.amount)) - Math.abs(row.amount)) < 0.01 &&
+          dateDiffDays(transaction.date, row.date ?? "") <= 2
+      ) ?? null
+    );
+  }
   const rowLooksTransfer = hasTransferKeyword(`${row.description} ${row.operationType}`);
 
   return (

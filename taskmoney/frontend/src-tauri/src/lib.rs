@@ -8,7 +8,7 @@ use sha2::Sha256;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::Manager;
+use tauri::{image::Image, Manager};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -164,6 +164,13 @@ async fn bybit_signed_get(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                let icon = Image::new(include_bytes!("app-icon-128.rgba"), 128, 128);
+                window.set_icon(icon)?;
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             bybit_signed_get,
             sqlite_execute_script,

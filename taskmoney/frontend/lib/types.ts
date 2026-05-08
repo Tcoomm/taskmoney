@@ -6,7 +6,7 @@ export type DebtType = "i_owe" | "owes_me";
 export type DebtStatus = "active" | "closed";
 export type BillingPeriod = "monthly" | "yearly" | "weekly";
 export type Money = string | number;
-export type CurrencyCode = "RUB" | "USD" | "EUR" | "CNY" | "KZT" | "TRY" | "AED" | "GBP";
+export type CurrencyCode = "RUB" | "USD" | "EUR" | "USDT" | "CNY" | "KZT" | "TRY" | "AED" | "GBP";
 export type CryptoNetwork = "ethereum" | "bsc" | "polygon" | "arbitrum" | "base";
 export type ExchangeProvider = "binance" | "bybit" | "okx";
 export type ExchangeEnvironment = "mainnet" | "testnet";
@@ -14,7 +14,8 @@ export type ExchangeBalanceSource = "live" | "mock" | "cached";
 export type AssetSourceType = "wallet" | "exchange" | "manual";
 export type AccountType = "bank" | "cash" | "exchange" | "wallet" | "manual";
 export type TransactionSource = "manual" | "bank_import" | "crypto" | "exchange" | "migration";
-export type BankPreset = "tinkoff" | "sber" | "alfa" | "generic";
+export type ExchangeRateSource = "manual" | "cached" | "cbr" | "coingecko" | "mock" | "fallback";
+export type BankPreset = "tbank" | "tinkoff" | "sber" | "alfa" | "generic";
 export type BankTransactionStatus = "pending" | "imported" | "duplicate" | "transfer_detected" | "error";
 export type FinancialInsightTone = "info" | "warning" | "success";
 export type FinancialInsightCode =
@@ -95,6 +96,13 @@ export interface Transaction {
   target_account_id?: number | null;
   amount: Money;
   currency: CurrencyCode;
+  originalAmount?: Money;
+  originalCurrency?: CurrencyCode;
+  baseAmount?: Money;
+  baseCurrency?: CurrencyCode;
+  exchangeRate?: Money;
+  exchangeRateDate?: string | null;
+  exchangeRateSource?: ExchangeRateSource;
   converted_amount?: Money;
   display_currency?: CurrencyCode;
   category_id?: number | null;
@@ -109,6 +117,16 @@ export interface Transaction {
   raw_description?: string | null;
   created_at: string;
   updated_at?: string;
+}
+
+export interface CurrencyRateEntry {
+  id: number;
+  fromCurrency: CurrencyCode;
+  toCurrency: CurrencyCode;
+  rate: Money;
+  date: string | null;
+  source: ExchangeRateSource;
+  createdAt: string;
 }
 
 export interface Goal {

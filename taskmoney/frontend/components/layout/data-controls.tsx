@@ -1,16 +1,25 @@
 "use client";
 
-import { ChangeEvent, useEffect, useRef, useState } from "react";
-import { Download, RefreshCcw, Upload } from "lucide-react";
+import Link from "next/link";
+import { useEffect, useState } from "react";
+import { RefreshCcw, Upload } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
-import { SUPPORTED_CURRENCIES } from "@/lib/currency";
+import { BASE_CURRENCIES } from "@/lib/currency";
 import { type Language, useI18n } from "@/lib/i18n";
 import { storage } from "@/lib/storage";
 import type { CurrencyCode, ExchangeRates } from "@/lib/types";
 
+const RATE_AUTO_REFRESH_AFTER_MS = 12 * 60 * 60 * 1000;
+
+function shouldAutoRefreshRates(exchangeRates: ExchangeRates | null) {
+  if (!exchangeRates) return true;
+  if (exchangeRates.source === "fallback") return true;
+  const updatedAt = exchangeRates.updated_at ? new Date(exchangeRates.updated_at).getTime() : 0;
+  return !updatedAt || Date.now() - updatedAt > RATE_AUTO_REFRESH_AFTER_MS;
+}
+
 export function DataControls() {
-  const inputRef = useRef<HTMLInputElement | null>(null);
   const [busy, setBusy] = useState(false);
   const [displayCurrency, setDisplayCurrency] = useState<CurrencyCode>("RUB");
   const [exchangeRates, setExchangeRates] = useState<ExchangeRates | null>(null);
@@ -31,32 +40,29 @@ export function DataControls() {
   }
 
   useEffect(() => {
+    let cancelled = false;
     storage.currency
       .getSettings()
-      .then((settings) => {
+      .then(async (settings) => {
+        if (cancelled) return;
         setDisplayCurrency(settings.displayCurrency);
         setExchangeRates(settings.exchangeRates);
+        if (shouldAutoRefreshRates(settings.exchangeRates) && navigator.onLine) {
+          try {
+            const refreshed = await storage.currency.refreshRates();
+            if (cancelled) return;
+            setDisplayCurrency(refreshed.displayCurrency);
+            setExchangeRates(refreshed.exchangeRates);
+          } catch {
+            // Keep cached fallback rates quietly when offline or CBR is unavailable.
+          }
+        }
       })
       .catch(() => setStatus(t.controls.currencyReadError));
+    return () => {
+      cancelled = true;
+    };
   }, [t.controls.currencyReadError]);
-
-  async function exportJson() {
-    if (!window.confirm(t.controls.sensitiveExportWarning)) return;
-    const json = await storage.exportJson();
-    const blob = new Blob([json], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `taskmoney-${new Date().toISOString().slice(0, 10)}.json`;
-    link.click();
-    URL.revokeObjectURL(url);
-  }
-
-  async function importJson(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
-    if (!file) return;
-    await reloadAfter(async () => storage.importJson(await file.text()));
-  }
 
   const rateText = exchangeRates?.date
     ? `${exchangeRates.source === "fallback" ? t.controls.fallbackRate : t.controls.cbr} ${exchangeRates.date}`
@@ -76,14 +82,14 @@ export function DataControls() {
       </select>
       <select
         className="h-9 rounded-md border bg-background px-3 text-sm"
-        aria-label={t.controls.displayCurrency}
+        aria-label={t.controls.baseCurrency}
         value={displayCurrency}
         disabled={busy}
         onChange={(event) => reloadAfter(() => storage.currency.setDisplayCurrency(event.target.value as CurrencyCode))}
       >
-        {SUPPORTED_CURRENCIES.map((currency) => (
-          <option key={currency.code} value={currency.code}>
-            {currency.code}
+        {BASE_CURRENCIES.map((currency) => (
+          <option key={currency} value={currency}>
+            {currency}
           </option>
         ))}
       </select>
@@ -91,19 +97,12 @@ export function DataControls() {
         <RefreshCcw className="h-4 w-4" />
         {t.controls.updateRates}
       </Button>
-      <Button variant="outline" size="sm" disabled={busy} onClick={() => reloadAfter(storage.resetLocalData)}>
-        <RefreshCcw className="h-4 w-4" />
-        {t.controls.resetData}
-      </Button>
-      <Button variant="outline" size="sm" disabled={busy} onClick={exportJson}>
-        <Download className="h-4 w-4" />
-        {t.controls.exportJson}
-      </Button>
-      <Button variant="outline" size="sm" disabled={busy} onClick={() => inputRef.current?.click()}>
+      <Button asChild variant="outline" size="sm">
+        <Link href="/finances/import">
         <Upload className="h-4 w-4" />
-        {t.controls.importJson}
+        {t.controls.importCenter}
+        </Link>
       </Button>
-      <input ref={inputRef} type="file" accept="application/json,.json" className="hidden" onChange={importJson} />
       <span className="text-xs text-muted-foreground">{status || rateText}</span>
     </div>
   );

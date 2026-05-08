@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { format } from "date-fns";
 import type { Locale } from "date-fns";
 import { AlertTriangle, Eye, Plus, RefreshCcw, ShieldCheck, Trash2 } from "lucide-react";
@@ -31,6 +31,7 @@ import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { getStoredSetting, setStoredSetting } from "@/lib/storage/index";
 import type {
   AssetBalance,
   CryptoNetwork,
@@ -48,6 +49,10 @@ type AssetTab = "overview" | "wallets" | "exchanges" | "insights";
 const NETWORKS: CryptoNetwork[] = ["ethereum", "bsc", "polygon", "arbitrum", "base"];
 const EXCHANGE_PROVIDERS: ExchangeProvider[] = ["binance", "bybit", "okx"];
 const EVM_ADDRESS_PATTERN = /^0x[a-fA-F0-9]{40}$/;
+const AUTO_REFRESH_STORAGE_KEY = "taskmoney.assets.autoRefreshMs";
+const AUTO_REFRESH_INITIALIZED_KEY = "taskmoney.assets.autoRefreshDefaultInitialized";
+const AUTO_REFRESH_OPTIONS = [0, 30_000, 60_000, 300_000, 900_000] as const;
+type AutoRefreshMs = (typeof AUTO_REFRESH_OPTIONS)[number];
 
 function shortAddress(value: string) {
   return value.length > 14 ? `${value.slice(0, 8)}...${value.slice(-6)}` : value;
@@ -83,7 +88,10 @@ export function AssetsView() {
   const [exchangeOpen, setExchangeOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [autoRefreshing, setAutoRefreshing] = useState(false);
+  const [autoRefreshMs, setAutoRefreshMs] = useState<AutoRefreshMs>(30_000);
   const [error, setError] = useState("");
+  const refreshInFlight = useRef(false);
   const { dateLocale, moneyLocale, t } = useI18n();
   const [walletForm, setWalletForm] = useState({
     label: "",
@@ -119,9 +127,76 @@ export function AssetsView() {
     }
   }, [t.assets.loadError]);
 
+  const refreshAll = useCallback(
+    async (options: { silent?: boolean } = {}) => {
+      if (refreshInFlight.current) return;
+      refreshInFlight.current = true;
+      if (options.silent) {
+        setAutoRefreshing(true);
+      } else {
+        setBusy(true);
+      }
+      try {
+        const nextSummary = await api.assets.refreshAll();
+        const [nextWallets, nextExchanges] = await Promise.all([api.assets.wallets.list(), api.assets.exchanges.list()]);
+        setSummary(nextSummary);
+        setWallets(nextWallets);
+        setExchanges(nextExchanges);
+        setError("");
+      } catch {
+        if (!options.silent) setError(t.assets.refreshError);
+      } finally {
+        refreshInFlight.current = false;
+        if (options.silent) {
+          setAutoRefreshing(false);
+        } else {
+          setBusy(false);
+        }
+      }
+    },
+    [t.assets.refreshError]
+  );
+
   useEffect(() => {
     loadAssets();
   }, [loadAssets]);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function readAutoRefresh() {
+      const saved = await getStoredSetting(AUTO_REFRESH_STORAGE_KEY);
+      const initialized = await getStoredSetting(AUTO_REFRESH_INITIALIZED_KEY);
+      const normalized = saved == null || (saved === "0" && initialized !== "true") ? String(30_000) : saved;
+
+      if (normalized !== saved) {
+        await setStoredSetting(AUTO_REFRESH_STORAGE_KEY, normalized);
+      }
+      if (initialized !== "true") {
+        await setStoredSetting(AUTO_REFRESH_INITIALIZED_KEY, "true");
+      }
+      const parsed = Number(normalized);
+      if (!cancelled && AUTO_REFRESH_OPTIONS.includes(parsed as AutoRefreshMs)) {
+        setAutoRefreshMs(parsed as AutoRefreshMs);
+      }
+    }
+    readAutoRefresh();
+    window.addEventListener("taskmoney-settings-updated", readAutoRefresh);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("taskmoney-settings-updated", readAutoRefresh);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!autoRefreshMs || (!wallets.length && !exchanges.length)) return;
+
+    const refreshTimer = window.setInterval(() => {
+      if (document.hidden || refreshInFlight.current) return;
+      refreshAll({ silent: true });
+    }, autoRefreshMs);
+
+    return () => window.clearInterval(refreshTimer);
+  }, [autoRefreshMs, exchanges.length, refreshAll, wallets.length]);
 
   const breakdownChart = useMemo(
     () =>
@@ -132,21 +207,6 @@ export function AssetsView() {
       })) ?? [],
     [summary, t.labels.netWorthBreakdown]
   );
-
-  async function refreshAll() {
-    setBusy(true);
-    try {
-      const nextSummary = await api.assets.refreshAll();
-      setSummary(nextSummary);
-      setWallets(await api.assets.wallets.list());
-      setExchanges(await api.assets.exchanges.list());
-      setError("");
-    } catch {
-      setError(t.assets.refreshError);
-    } finally {
-      setBusy(false);
-    }
-  }
 
   async function createWallet(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -176,7 +236,10 @@ export function AssetsView() {
     event.preventDefault();
     setBusy(true);
     try {
-      const account = await api.assets.exchanges.create(exchangeForm);
+      const account = await api.assets.exchanges.create({
+        ...exchangeForm,
+        api_key_hint: exchangeForm.label
+      });
       await api.assets.exchanges.refresh(account.id);
       setExchangeOpen(false);
       setExchangeForm({
@@ -299,7 +362,8 @@ export function AssetsView() {
             {t.assets.lastUpdated}:{" "}
             {lastUpdatedLabel(summary.last_updated_at, t.assets.neverUpdated, t.common.dateTime, dateLocale)}
           </Badge>
-          <Button onClick={refreshAll} disabled={busy}>
+          {autoRefreshing ? <Badge variant="secondary">{t.assets.refreshing}</Badge> : null}
+          <Button onClick={() => refreshAll()} disabled={busy || autoRefreshing}>
             <RefreshCcw className="h-4 w-4" />
             {t.assets.refreshBalances}
           </Button>
@@ -518,16 +582,15 @@ export function AssetsView() {
                     </div>
                   </div>
                   <div className="grid gap-4 sm:grid-cols-2">
-                    <div className="space-y-2">
+                    <div className="space-y-2 sm:col-span-2">
                       <Label>{t.assets.exchanges.label}</Label>
-                      <Input value={exchangeForm.label} onChange={(event) => setExchangeForm({ ...exchangeForm, label: event.target.value })} required />
-                    </div>
-                    <div className="space-y-2">
-                      <Label>{t.assets.exchanges.apiKeyHint}</Label>
                       <Input
-                        value={exchangeForm.api_key_hint}
-                        onChange={(event) => setExchangeForm({ ...exchangeForm, api_key_hint: event.target.value })}
+                        value={exchangeForm.label}
+                        onChange={(event) =>
+                          setExchangeForm({ ...exchangeForm, label: event.target.value, api_key_hint: event.target.value })
+                        }
                         placeholder={t.assets.exchanges.connectionPlaceholder}
+                        required
                       />
                     </div>
                   </div>
@@ -579,8 +642,7 @@ export function AssetsView() {
                     <div>
                       <CardTitle>{account.label}</CardTitle>
                       <p className="mt-1 text-sm text-muted-foreground">
-                        {t.labels.exchangeProvider[account.provider]} · {t.labels.exchangeEnvironment[account.environment]} ·{" "}
-                        {account.api_key_hint}
+                        {t.labels.exchangeProvider[account.provider]} · {t.labels.exchangeEnvironment[account.environment]}
                       </p>
                       <div className="mt-2 flex flex-wrap gap-2">
                         <Badge variant={account.balance_source === "live" ? "success" : account.balance_source === "mock" ? "warning" : "secondary"}>

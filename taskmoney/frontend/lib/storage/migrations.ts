@@ -1,4 +1,4 @@
-export const SQLITE_SCHEMA_VERSION = 1;
+export const SQLITE_SCHEMA_VERSION = 2;
 
 export const SQLITE_MIGRATIONS = [
   {
@@ -195,6 +195,30 @@ CREATE INDEX IF NOT EXISTS idx_bank_transactions_account_id ON bank_transactions
 CREATE INDEX IF NOT EXISTS idx_bank_imports_file_hash ON bank_imports(file_hash);
 CREATE INDEX IF NOT EXISTS idx_asset_balances_source ON asset_balances(source_type, source_id);
 CREATE INDEX IF NOT EXISTS idx_net_worth_snapshots_date ON net_worth_snapshots(date);
+`
+  },
+  {
+    version: 2,
+    sql: `
+ALTER TABLE transactions ADD COLUMN original_amount REAL;
+ALTER TABLE transactions ADD COLUMN original_currency TEXT;
+ALTER TABLE transactions ADD COLUMN base_amount REAL;
+ALTER TABLE transactions ADD COLUMN base_currency TEXT;
+ALTER TABLE transactions ADD COLUMN exchange_rate REAL;
+ALTER TABLE transactions ADD COLUMN exchange_rate_date TEXT;
+ALTER TABLE transactions ADD COLUMN exchange_rate_source TEXT;
+
+CREATE TABLE IF NOT EXISTS currency_rates (
+  id TEXT PRIMARY KEY,
+  from_currency TEXT NOT NULL,
+  to_currency TEXT NOT NULL,
+  rate REAL NOT NULL,
+  date TEXT,
+  source TEXT NOT NULL CHECK (source IN ('manual', 'cached', 'cbr', 'coingecko', 'mock', 'fallback')),
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_currency_rates_pair_date ON currency_rates(from_currency, to_currency, date);
 `
   }
 ];
