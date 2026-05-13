@@ -8,13 +8,15 @@ export function MetricCard({
   value,
   icon: Icon,
   tone = "default",
-  caption
+  caption,
+  className
 }: {
   title: string;
   value: string;
   icon: LucideIcon;
   tone?: "default" | "success" | "danger" | "warning";
   caption?: string;
+  className?: string;
 }) {
   const toneClass = {
     default: "text-neutral-900 dark:text-neutral-100",
@@ -24,7 +26,7 @@ export function MetricCard({
   }[tone];
 
   return (
-    <Card>
+    <Card className={className}>
       <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
         <CardTitle className="text-sm font-medium text-muted-foreground">{title}</CardTitle>
         <Icon className={cn("h-4 w-4", toneClass)} />

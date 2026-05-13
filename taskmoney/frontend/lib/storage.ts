@@ -1246,6 +1246,21 @@ export const storage = {
           transaction.category_id === id ? { ...transaction, category_id: null, category: null } : transaction
         );
       });
+    },
+    async merge(sourceIds: number[], targetId: number) {
+      return mutateState((state) => {
+        const sourceSet = new Set(sourceIds.filter((id) => id !== targetId));
+        if (!sourceSet.size) return state.categories.find((category) => category.id === targetId) ?? null;
+        const target = state.categories.find((category) => category.id === targetId);
+        if (!target) throw new Error("Target category not found");
+        state.transactions = state.transactions.map((transaction) =>
+          transaction.category_id && sourceSet.has(transaction.category_id)
+            ? normalizeTransaction({ ...transaction, category_id: targetId, updated_at: nowIso() })
+            : transaction
+        );
+        state.categories = state.categories.filter((category) => !sourceSet.has(category.id));
+        return target;
+      });
     }
   },
   transactions: {

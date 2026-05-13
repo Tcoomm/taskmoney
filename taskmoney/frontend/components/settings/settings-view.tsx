@@ -3,6 +3,12 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, RefreshCcw, Trash2 } from "lucide-react";
 
+import {
+  CHART_LABEL_MODE_SETTING_KEY,
+  CHART_LABEL_MODES,
+  normalizeChartLabelMode,
+  type ChartLabelMode
+} from "@/components/charts/labeled-donut-chart";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -14,9 +20,11 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { BASE_CURRENCIES } from "@/lib/currency";
 import { useI18n } from "@/lib/i18n";
 import { storage } from "@/lib/storage";
 import { getStoredSetting, setStoredSetting } from "@/lib/storage/index";
+import type { CurrencyCode } from "@/lib/types";
 
 const DELETE_PHRASE = "УДАЛИТЬ";
 const SUBSCRIPTIONS_SETTING_KEY = "taskmoney.subscriptions.enabled";
@@ -32,15 +40,22 @@ export function SettingsView() {
   const [status, setStatus] = useState("");
   const [subscriptionsEnabled, setSubscriptionsEnabled] = useState(false);
   const [autoRefreshMs, setAutoRefreshMs] = useState<(typeof autoRefreshOptions)[number]>("30000");
+  const [chartLabelMode, setChartLabelMode] = useState<ChartLabelMode>("off");
+  const [displayCurrency, setDisplayCurrency] = useState<CurrencyCode>("RUB");
+  const { language, setLanguage } = useI18n();
 
   useEffect(() => {
     Promise.all([
       getStoredSetting(SUBSCRIPTIONS_SETTING_KEY),
       getStoredSetting(ASSET_AUTO_REFRESH_KEY),
-      getStoredSetting(ASSET_AUTO_REFRESH_INITIALIZED_KEY)
+      getStoredSetting(ASSET_AUTO_REFRESH_INITIALIZED_KEY),
+      getStoredSetting(CHART_LABEL_MODE_SETTING_KEY),
+      storage.currency.getSettings()
     ])
-      .then(async ([subscriptions, refresh, refreshInitialized]) => {
+      .then(async ([subscriptions, refresh, refreshInitialized, savedChartLabelMode, currencySettings]) => {
         setSubscriptionsEnabled(subscriptions === "true");
+        setChartLabelMode(normalizeChartLabelMode(savedChartLabelMode));
+        setDisplayCurrency(currencySettings.displayCurrency);
         const normalizedRefresh =
           refresh == null || (refresh === "0" && refreshInitialized !== "true") ? "30000" : refresh;
 
@@ -69,6 +84,18 @@ export function SettingsView() {
     window.dispatchEvent(new Event("taskmoney-settings-updated"));
   }
 
+  async function updateChartLabelMode(value: ChartLabelMode) {
+    setChartLabelMode(value);
+    await setStoredSetting(CHART_LABEL_MODE_SETTING_KEY, value);
+    window.dispatchEvent(new Event("taskmoney-settings-updated"));
+  }
+
+  async function updateDisplayCurrency(value: CurrencyCode) {
+    setDisplayCurrency(value);
+    await storage.currency.setDisplayCurrency(value);
+    window.location.reload();
+  }
+
   async function resetAllData() {
     if (phrase !== DELETE_PHRASE) return;
     setBusy(true);
@@ -88,6 +115,40 @@ export function SettingsView() {
         <h1 className="text-2xl font-semibold tracking-normal">{t.settings.title}</h1>
         <p className="mt-1 text-sm text-muted-foreground">{t.settings.subtitle}</p>
       </div>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>{t.settings.localPreferences}</CardTitle>
+        </CardHeader>
+        <CardContent className="grid gap-4 md:grid-cols-2">
+          <div className="rounded-md border bg-background/60 p-3">
+            <p className="text-sm font-medium">{t.settings.language}</p>
+            <select
+              className="mt-3 h-9 w-full rounded-md border bg-background px-3 text-sm"
+              value={language}
+              onChange={(event) => setLanguage(event.target.value as typeof language)}
+            >
+              <option value="ru">RU</option>
+              <option value="en">EN</option>
+            </select>
+          </div>
+          <div className="rounded-md border bg-background/60 p-3">
+            <p className="text-sm font-medium">{t.settings.currency}</p>
+            <select
+              className="mt-3 h-9 w-full rounded-md border bg-background px-3 text-sm"
+              value={displayCurrency}
+              onChange={(event) => updateDisplayCurrency(event.target.value as CurrencyCode)}
+            >
+              {BASE_CURRENCIES.map((currency) => (
+                <option key={currency} value={currency}>
+                  {currency}
+                </option>
+              ))}
+            </select>
+            <p className="mt-2 text-xs leading-5 text-muted-foreground">{t.settings.currencyDescription}</p>
+          </div>
+        </CardContent>
+      </Card>
 
       <Card>
         <CardHeader>
@@ -123,6 +184,21 @@ export function SettingsView() {
               ))}
             </select>
             <p className="mt-2 text-xs leading-5 text-muted-foreground">{t.settings.assetAutoRefreshDescription}</p>
+          </div>
+          <div className="rounded-md border bg-background/60 p-3">
+            <p className="text-sm font-medium">{t.settings.showChartLabels}</p>
+            <select
+              className="mt-3 h-9 w-full rounded-md border bg-background px-3 text-sm"
+              value={chartLabelMode}
+              onChange={(event) => updateChartLabelMode(event.target.value as ChartLabelMode)}
+            >
+              {CHART_LABEL_MODES.map((value) => (
+                <option key={value} value={value}>
+                  {t.settings.chartLabelModeOptions[value]}
+                </option>
+              ))}
+            </select>
+            <p className="mt-2 text-xs leading-5 text-muted-foreground">{t.settings.chartLabelsDescription}</p>
           </div>
         </CardContent>
       </Card>

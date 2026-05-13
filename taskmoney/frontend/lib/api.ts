@@ -87,7 +87,8 @@ export const api = {
     list: (type?: Category["type"] | "all") => storage.categories.list(type),
     create: (body: Pick<Category, "name" | "type" | "color" | "icon">) => storage.categories.create(body),
     update: (id: number, body: Partial<Category>) => storage.categories.update(id, body),
-    delete: (id: number) => storage.categories.delete(id)
+    delete: (id: number) => storage.categories.delete(id),
+    merge: (sourceIds: number[], targetId: number) => storage.categories.merge(sourceIds, targetId)
   },
   transactions: {
     list: (type?: TransactionType | "all") => storage.transactions.list(type),

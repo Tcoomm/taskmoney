@@ -5,10 +5,13 @@ import { useEffect, useState } from "react";
 import { RefreshCcw, Upload } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { LoadingButton } from "@/components/ui/loading-button";
+import { useToast } from "@/components/ui/toast";
 import { BASE_CURRENCIES } from "@/lib/currency";
 import { type Language, useI18n } from "@/lib/i18n";
 import { storage } from "@/lib/storage";
 import type { CurrencyCode, ExchangeRates } from "@/lib/types";
+import { useAsyncAction } from "@/lib/use-async-action";
 
 const RATE_AUTO_REFRESH_AFTER_MS = 12 * 60 * 60 * 1000;
 
@@ -25,6 +28,8 @@ export function DataControls() {
   const [exchangeRates, setExchangeRates] = useState<ExchangeRates | null>(null);
   const [status, setStatus] = useState("");
   const { language, setLanguage, t } = useI18n();
+  const toast = useToast();
+  const rateAction = useAsyncAction<unknown>();
 
   async function reloadAfter(action: () => Promise<unknown>) {
     setBusy(true);
@@ -37,6 +42,19 @@ export function DataControls() {
     } finally {
       setBusy(false);
     }
+  }
+
+  async function refreshRates() {
+    await rateAction.run(async () => {
+      const refreshed = await storage.currency.refreshRates();
+      setDisplayCurrency(refreshed.displayCurrency);
+      setExchangeRates(refreshed.exchangeRates);
+      toast.success(t.feedback.ratesUpdated);
+      return refreshed;
+    }).catch(() => {
+      setStatus(t.controls.actionFailed);
+      toast.error(t.controls.actionFailed);
+    });
   }
 
   useEffect(() => {
@@ -69,22 +87,22 @@ export function DataControls() {
     : t.controls.fallbackRates;
 
   return (
-    <div className="flex flex-wrap items-center gap-2">
+    <div className="flex w-full items-center gap-2 overflow-x-auto pb-1 xl:w-auto xl:flex-wrap xl:overflow-visible xl:pb-0">
       <select
-        className="h-9 rounded-md border bg-background px-3 text-sm"
+        className="h-11 shrink-0 rounded-md border bg-background px-3 text-sm xl:h-9"
         aria-label={t.controls.language}
         value={language}
-        disabled={busy}
+        disabled={busy || rateAction.loading}
         onChange={(event) => setLanguage(event.target.value as Language)}
       >
         <option value="ru">RU</option>
         <option value="en">EN</option>
       </select>
       <select
-        className="h-9 rounded-md border bg-background px-3 text-sm"
+        className="h-11 shrink-0 rounded-md border bg-background px-3 text-sm xl:h-9"
         aria-label={t.controls.baseCurrency}
         value={displayCurrency}
-        disabled={busy}
+        disabled={busy || rateAction.loading}
         onChange={(event) => reloadAfter(() => storage.currency.setDisplayCurrency(event.target.value as CurrencyCode))}
       >
         {BASE_CURRENCIES.map((currency) => (
@@ -93,17 +111,26 @@ export function DataControls() {
           </option>
         ))}
       </select>
-      <Button variant="outline" size="sm" disabled={busy} onClick={() => reloadAfter(storage.currency.refreshRates)}>
+      <LoadingButton
+        className="min-h-11 shrink-0 xl:min-h-0"
+        variant="outline"
+        size="sm"
+        disabled={busy}
+        loading={rateAction.loading}
+        success={rateAction.success}
+        loadingText={t.feedback.updating}
+        onClick={refreshRates}
+      >
         <RefreshCcw className="h-4 w-4" />
         {t.controls.updateRates}
-      </Button>
-      <Button asChild variant="outline" size="sm">
+      </LoadingButton>
+      <Button asChild className="min-h-11 shrink-0 xl:min-h-0" variant="outline" size="sm">
         <Link href="/finances/import">
-        <Upload className="h-4 w-4" />
-        {t.controls.importCenter}
+          <Upload className="h-4 w-4" />
+          {t.controls.importCenter}
         </Link>
       </Button>
-      <span className="text-xs text-muted-foreground">{status || rateText}</span>
+      <span className="shrink-0 text-xs text-muted-foreground">{status || rateText}</span>
     </div>
   );
 }

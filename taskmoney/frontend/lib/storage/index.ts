@@ -1,9 +1,12 @@
 import { createEmptyData, type LocalData } from "@/lib/local-data";
 import { readLegacyState } from "@/lib/storage/legacy-migration";
+import { indexedDbStorage } from "@/lib/storage/indexeddb";
 import { sqliteStorage } from "@/lib/storage/sqlite";
+import type { StorageBackend } from "@/lib/storage/types";
 
 let memoryState: LocalData | null = null;
 const memorySettings = new Map<string, string>();
+let activeBackend: StorageBackend | null = null;
 let initialized = false;
 
 function hasMeaningfulData(state: LocalData | null) {
@@ -25,49 +28,51 @@ function hasMeaningfulData(state: LocalData | null) {
 async function ensureInitialized() {
   if (initialized) return;
 
-  if (!sqliteStorage.isAvailable()) {
+  activeBackend = sqliteStorage.isAvailable() ? sqliteStorage : indexedDbStorage.isAvailable() ? indexedDbStorage : null;
+
+  if (!activeBackend) {
     memoryState = memoryState ?? createEmptyData();
     initialized = true;
     return;
   }
 
-  await sqliteStorage.initialize();
-  const migrationCompleted = await sqliteStorage.getSetting("legacy_migration_completed");
+  await activeBackend.initialize();
+  const migrationCompleted = await activeBackend.getSetting("legacy_migration_completed");
   if (migrationCompleted !== "true") {
-    const [currentState, legacyState] = await Promise.all([sqliteStorage.readState(), readLegacyState()]);
+    const [currentState, legacyState] = await Promise.all([activeBackend.readState(), readLegacyState()]);
     if (!hasMeaningfulData(currentState) && legacyState) {
-      await sqliteStorage.writeState(legacyState);
+      await activeBackend.writeState(legacyState);
     }
-    await sqliteStorage.setSetting("legacy_migration_completed", "true");
-    await sqliteStorage.setSetting("legacy_migration_completed_at", new Date().toISOString());
+    await activeBackend.setSetting("legacy_migration_completed", "true");
+    await activeBackend.setSetting("legacy_migration_completed_at", new Date().toISOString());
   }
   initialized = true;
 }
 
 export async function readStoredState(): Promise<LocalData | null> {
   await ensureInitialized();
-  if (!sqliteStorage.isAvailable()) {
+  if (!activeBackend) {
     return memoryState;
   }
-  return sqliteStorage.readState();
+  return activeBackend.readState();
 }
 
 export async function writeStoredState(data: LocalData): Promise<void> {
   await ensureInitialized();
-  if (!sqliteStorage.isAvailable()) {
+  if (!activeBackend) {
     memoryState = data;
     return;
   }
-  await sqliteStorage.writeState(data);
+  await activeBackend.writeState(data);
 }
 
 export async function resetStoredState(data: LocalData): Promise<void> {
   await ensureInitialized();
-  if (!sqliteStorage.isAvailable()) {
+  if (!activeBackend) {
     memoryState = data;
     return;
   }
-  await sqliteStorage.resetState(data);
+  await activeBackend.resetState(data);
 }
 
 export async function isSqliteAvailable() {
@@ -76,17 +81,17 @@ export async function isSqliteAvailable() {
 
 export async function getStoredSetting(key: string) {
   await ensureInitialized();
-  if (!sqliteStorage.isAvailable()) {
+  if (!activeBackend) {
     return memorySettings.get(key) ?? null;
   }
-  return sqliteStorage.getSetting(key);
+  return activeBackend.getSetting(key);
 }
 
 export async function setStoredSetting(key: string, value: string) {
   await ensureInitialized();
-  if (!sqliteStorage.isAvailable()) {
+  if (!activeBackend) {
     memorySettings.set(key, value);
     return;
   }
-  await sqliteStorage.setSetting(key, value);
+  await activeBackend.setSetting(key, value);
 }

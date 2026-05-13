@@ -5,6 +5,7 @@ const internalHost = process.env.TAURI_DEV_HOST || "localhost";
 const nextConfig = {
   reactStrictMode: true,
   output: "export",
+  trailingSlash: true,
   images: {
     unoptimized: true
   },

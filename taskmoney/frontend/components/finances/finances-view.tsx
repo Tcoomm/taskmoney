@@ -26,13 +26,16 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { LoadingButton } from "@/components/ui/loading-button";
 import { Textarea } from "@/components/ui/textarea";
+import { useToast } from "@/components/ui/toast";
 import { api } from "@/lib/api";
 import { CATEGORY_TYPE_COLORS, categoryDisplayColor, normalizeCategoryName } from "@/lib/category-colors";
 import { SUPPORTED_CURRENCIES } from "@/lib/currency";
 import { useI18n } from "@/lib/i18n";
 import { getStoredSetting, setStoredSetting } from "@/lib/storage/index";
 import type { Account, Category, CurrencyCode, Transaction, TransactionType } from "@/lib/types";
+import { useAsyncAction } from "@/lib/use-async-action";
 import { cn, formatMoney, toNumber } from "@/lib/utils";
 
 const transactionTypes: (TransactionType | "all")[] = ["all", "income", "expense", "transfer"];
@@ -44,7 +47,8 @@ const OPERATION_COLUMNS_STORAGE_KEY = "taskmoney.finances.operationColumns";
 type CategoryFilter = "all" | "income" | "expense" | "unused" | "duplicates";
 type Density = "compact" | "comfortable";
 
-const PAGE_SIZE = 100;
+const PAGE_SIZE = 50;
+const MOBILE_PAGE_SIZE = 25;
 
 function normalizeOperationColumns(value: unknown): OperationColumn[] {
   const parsed = Array.isArray(value) ? value : [];
@@ -78,13 +82,56 @@ function levenshtein(left: string, right: string) {
   return previous[right.length];
 }
 
+function useDebouncedValue<T>(value: T, delayMs: number) {
+  const [debounced, setDebounced] = useState(value);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebounced(value), delayMs);
+    return () => window.clearTimeout(timer);
+  }, [delayMs, value]);
+
+  return debounced;
+}
+
+function DateFilterField({
+  label,
+  value,
+  onChange,
+  className
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  className?: string;
+}) {
+  return (
+    <label
+      className={cn(
+        "flex h-11 min-w-0 items-center gap-2 rounded-md border border-input bg-background px-3 text-sm transition-colors focus-within:ring-2 focus-within:ring-ring md:h-10",
+        className
+      )}
+    >
+      <span className="shrink-0 text-xs font-medium text-muted-foreground">{label}</span>
+      <input
+        className="h-full min-w-0 flex-1 bg-transparent text-sm outline-none [color-scheme:light] dark:[color-scheme:dark]"
+        type="date"
+        value={value}
+        aria-label={label}
+        onChange={(event) => onChange(event.target.value)}
+      />
+    </label>
+  );
+}
+
 export function FinancesView() {
+  const toast = useToast();
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [typeFilter, setTypeFilter] = useState<TransactionType | "all">("all");
   const [open, setOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
+  const [categoryCreateOpen, setCategoryCreateOpen] = useState(false);
   const [editingTransaction, setEditingTransaction] = useState<Transaction | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
@@ -97,7 +144,14 @@ export function FinancesView() {
     transfer: PAGE_SIZE,
     uncategorized: PAGE_SIZE
   });
+  const [mobileVisibleCounts, setMobileVisibleCounts] = useState<Record<OperationColumn, number>>({
+    income: MOBILE_PAGE_SIZE,
+    expense: MOBILE_PAGE_SIZE,
+    transfer: MOBILE_PAGE_SIZE,
+    uncategorized: MOBILE_PAGE_SIZE
+  });
   const [density, setDensity] = useState<Density>("compact");
+  const [mobileOperationTab, setMobileOperationTab] = useState<OperationColumn>("expense");
   const [searchQuery, setSearchQuery] = useState("");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
@@ -111,6 +165,12 @@ export function FinancesView() {
   const [mergeTargetId, setMergeTargetId] = useState("");
   const [mergeNewName, setMergeNewName] = useState("");
   const { dateLocale, moneyLocale, t } = useI18n();
+  const debouncedSearchQuery = useDebouncedValue(searchQuery, 200);
+  const debouncedCategorySearch = useDebouncedValue(categorySearch, 200);
+  const createTransactionAction = useAsyncAction<Transaction>();
+  const editTransactionAction = useAsyncAction<Transaction>();
+  const deleteTransactionAction = useAsyncAction<void>();
+  const mergeCategoryAction = useAsyncAction<unknown>();
   const [transactionForm, setTransactionForm] = useState({
     type: "expense" as TransactionType,
     amount: "",
@@ -177,6 +237,22 @@ export function FinancesView() {
   }, [loadData]);
 
   useEffect(() => {
+    function openAddDialog() {
+      setOpen(true);
+    }
+    window.addEventListener("taskmoney-open-add-transaction", openAddDialog);
+    return () => window.removeEventListener("taskmoney-open-add-transaction", openAddDialog);
+  }, []);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("add") === "transaction") {
+      setOpen(true);
+      window.history.replaceState(null, "", "/finances");
+    }
+  }, []);
+
+  useEffect(() => {
     let cancelled = false;
     getStoredSetting(OPERATION_COLUMNS_STORAGE_KEY)
       .then((stored) => {
@@ -210,6 +286,12 @@ export function FinancesView() {
       setOperationColumns((current) => normalizeOperationColumns([...current, "transfer"]));
     }
   }, [operationColumns, operationColumnsLoaded, transactions]);
+
+  useEffect(() => {
+    if (!operationColumns.includes(mobileOperationTab)) {
+      setMobileOperationTab(operationColumns[0] ?? "income");
+    }
+  }, [mobileOperationTab, operationColumns]);
 
   const totals = useMemo(() => {
     return transactions.reduce(
@@ -300,7 +382,7 @@ export function FinancesView() {
     return suggestions.slice(0, 5);
   }, [categories]);
   const visibleCategories = useMemo(() => {
-    const query = categorySearch.trim().toLowerCase();
+    const query = debouncedCategorySearch.trim().toLowerCase();
     return categoriesByUsage.filter((category) => {
       if (categoryFilter === "income" && category.type !== "income") return false;
       if (categoryFilter === "expense" && category.type !== "expense") return false;
@@ -309,10 +391,10 @@ export function FinancesView() {
       if (!query) return true;
       return category.name.toLowerCase().includes(query);
     });
-  }, [categoriesByUsage, categoryFilter, categorySearch, categoryStats, duplicateCategoryIds]);
+  }, [categoriesByUsage, categoryFilter, debouncedCategorySearch, categoryStats, duplicateCategoryIds]);
 
   const filteredTransactions = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase();
+    const query = debouncedSearchQuery.trim().toLowerCase();
     return transactions.filter((transaction) => {
       if (typeFilter !== "all" && transaction.type !== typeFilter) return false;
       if (transactionCategoryFilter !== "all" && String(transaction.category_id ?? "") !== transactionCategoryFilter) return false;
@@ -328,7 +410,7 @@ export function FinancesView() {
         .toLowerCase()
         .includes(query);
     });
-  }, [categoryById, dateFrom, dateTo, searchQuery, transactionCategoryFilter, transactions, typeFilter]);
+  }, [categoryById, dateFrom, dateTo, debouncedSearchQuery, transactionCategoryFilter, transactions, typeFilter]);
 
   const operationsByColumn = useMemo<Record<OperationColumn, Transaction[]>>(
     () => ({
@@ -343,8 +425,8 @@ export function FinancesView() {
 
   async function createTransaction(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    try {
-      await api.transactions.create({
+    await createTransactionAction.run(async () => {
+      const created = await api.transactions.create({
         type: transactionForm.type,
         amount: Number(transactionForm.amount),
         currency: transactionForm.currency,
@@ -366,9 +448,12 @@ export function FinancesView() {
         date: new Date().toISOString().slice(0, 10)
       });
       await loadData();
-    } catch (err) {
+      toast.success(t.feedback.saved);
+      return created;
+    }).catch(() => {
       setError(t.finances.createTransactionError);
-    }
+      toast.error(t.finances.createTransactionError);
+    });
   }
 
   async function createCategory(event: FormEvent<HTMLFormElement>) {
@@ -381,9 +466,12 @@ export function FinancesView() {
       };
       await api.categories.create(nextCategory);
       setCategoryForm({ name: "", type: "expense", color: CATEGORY_TYPE_COLORS.expense, icon: "wallet" });
+      setCategoryCreateOpen(false);
       await loadData();
+      toast.success(t.feedback.saved);
     } catch (err) {
       setError(t.finances.createCategoryError);
+      toast.error(t.finances.createCategoryError);
     }
   }
 
@@ -406,8 +494,10 @@ export function FinancesView() {
       setCategoryEditOpen(false);
       setEditingCategoryId(null);
       await loadData();
+      toast.success(t.feedback.saved);
     } catch {
       setError(t.finances.createCategoryError);
+      toast.error(t.finances.createCategoryError);
     }
   }
 
@@ -416,15 +506,20 @@ export function FinancesView() {
     try {
       await api.categories.delete(category.id);
       await loadData();
+      toast.success(t.feedback.deleted);
     } catch {
       setError(t.finances.createCategoryError);
+      toast.error(t.finances.createCategoryError);
     }
   }
 
   async function deleteTransaction(id: number) {
     if (!window.confirm(t.finances.deleteTransactionConfirm)) return;
-    await api.transactions.delete(id);
-    setTransactions((current) => current.filter((transaction) => transaction.id !== id));
+    await deleteTransactionAction.run(async () => {
+      await api.transactions.delete(id);
+      setTransactions((current) => current.filter((transaction) => transaction.id !== id));
+      toast.success(t.feedback.deleted);
+    }).catch(() => toast.error(t.controls.actionFailed));
   }
 
   function openEditTransaction(transaction: Transaction) {
@@ -444,7 +539,7 @@ export function FinancesView() {
   async function saveEditedTransaction(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!editingTransaction) return;
-    try {
+    await editTransactionAction.run(async () => {
       const updated = await api.transactions.update(editingTransaction.id, {
         type: editTransactionForm.type,
         kind: editTransactionForm.type,
@@ -464,9 +559,12 @@ export function FinancesView() {
       setEditOpen(false);
       setEditingTransaction(null);
       await loadData();
-    } catch {
+      toast.success(t.feedback.saved);
+      return updated;
+    }).catch(() => {
       setError(t.finances.createTransactionError);
-    }
+      toast.error(t.finances.createTransactionError);
+    });
   }
 
   async function updateTransactionCategory(transaction: Transaction, categoryId: string) {
@@ -491,6 +589,13 @@ export function FinancesView() {
 
   function showMore(column: OperationColumn) {
     setVisibleCounts((current) => ({ ...current, [column]: (current[column] ?? PAGE_SIZE) + PAGE_SIZE }));
+  }
+
+  function showMoreMobile(column: OperationColumn) {
+    setMobileVisibleCounts((current) => ({
+      ...current,
+      [column]: (current[column] ?? MOBILE_PAGE_SIZE) + MOBILE_PAGE_SIZE
+    }));
   }
 
   function toggleCategorySelection(id: number) {
@@ -522,7 +627,7 @@ export function FinancesView() {
       setError(t.finances.mergeSameTypeOnly);
       return;
     }
-    try {
+    await mergeCategoryAction.run(async () => {
       let targetId = mergeTargetId ? Number(mergeTargetId) : null;
       if (mergeNewName.trim()) {
         const created = await api.categories.create({
@@ -539,20 +644,17 @@ export function FinancesView() {
       }
       if (!targetId) return;
       const sourceIds = sourceCategories.map((category) => category.id).filter((id) => id !== targetId);
-      await Promise.all(
-        transactions
-          .filter((transaction) => transaction.category_id && sourceIds.includes(transaction.category_id))
-          .map((transaction) => api.transactions.update(transaction.id, { category_id: targetId }))
-      );
-      await Promise.all(sourceIds.map((id) => api.categories.delete(id)));
+      await api.categories.merge(sourceIds, targetId);
       setSelectedCategoryIds(new Set());
       setMergeOpen(false);
       setMergeTargetId("");
       setMergeNewName("");
       await loadData();
-    } catch {
+      toast.success(t.feedback.categoriesMerged);
+    }).catch(() => {
       setError(t.finances.mergeCategoryError);
-    }
+      toast.error(t.finances.mergeCategoryError);
+    });
   }
 
   function operationColumnTitle(column: OperationColumn) {
@@ -574,7 +676,7 @@ export function FinancesView() {
         <div className="flex flex-wrap gap-2">
           <Dialog open={open} onOpenChange={setOpen}>
           <DialogTrigger asChild>
-            <Button>
+            <Button className="hidden md:inline-flex">
               <Plus className="h-4 w-4" />
               {t.finances.addTransaction}
             </Button>
@@ -675,10 +777,16 @@ export function FinancesView() {
                   onChange={(event) => setTransactionForm({ ...transactionForm, description: event.target.value })}
                 />
               </div>
-              <Button type="submit" className="w-full">
+              <LoadingButton
+                type="submit"
+                className="w-full"
+                loading={createTransactionAction.loading}
+                success={createTransactionAction.success}
+                loadingText={t.feedback.saving}
+              >
                 <Plus className="h-4 w-4" />
                 {t.finances.saveTransaction}
-              </Button>
+              </LoadingButton>
             </form>
           </DialogContent>
           </Dialog>
@@ -783,10 +891,57 @@ export function FinancesView() {
                     onChange={(event) => setEditTransactionForm({ ...editTransactionForm, description: event.target.value })}
                   />
                 </div>
-                <Button type="submit" className="w-full">
+                <LoadingButton
+                  type="submit"
+                  className="w-full"
+                  loading={editTransactionAction.loading}
+                  success={editTransactionAction.success}
+                  loadingText={t.feedback.saving}
+                >
                   <Check className="h-4 w-4" />
                   {t.finances.saveTransaction}
-                </Button>
+                </LoadingButton>
+              </form>
+            </DialogContent>
+          </Dialog>
+          <Dialog open={categoryCreateOpen} onOpenChange={setCategoryCreateOpen}>
+            <DialogContent>
+              <DialogHeader>
+                <DialogTitle>{t.finances.createCategory}</DialogTitle>
+              </DialogHeader>
+              <form className="space-y-4" onSubmit={createCategory}>
+                <div className="space-y-2">
+                  <Label>{t.finances.categoryName}</Label>
+                  <Input
+                    aria-label={t.finances.categoryName}
+                    placeholder={t.finances.categoryPlaceholder}
+                    value={categoryForm.name}
+                    onChange={(event) => setCategoryForm({ ...categoryForm, name: event.target.value })}
+                    required
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label>{t.finances.type}</Label>
+                  <select
+                    className="h-10 w-full rounded-md border bg-background px-3 text-sm"
+                    aria-label={t.finances.type}
+                    value={categoryForm.type}
+                    onChange={(event) =>
+                      setCategoryForm({
+                        ...categoryForm,
+                        type: event.target.value as Category["type"],
+                        color: CATEGORY_TYPE_COLORS[event.target.value as Category["type"]]
+                      })
+                    }
+                  >
+                    <option value="income">{t.labels.transactionType.income}</option>
+                    <option value="expense">{t.labels.transactionType.expense}</option>
+                  </select>
+                </div>
+                <LoadingButton type="submit" className="w-full" loadingText={t.feedback.saving}>
+                  <Plus className="h-4 w-4" />
+                  {t.finances.createCategory}
+                </LoadingButton>
               </form>
             </DialogContent>
           </Dialog>
@@ -832,10 +987,10 @@ export function FinancesView() {
                     />
                   </div>
                 </div>
-                <Button type="submit" className="w-full">
+                <LoadingButton type="submit" className="w-full" loadingText={t.feedback.saving}>
                   <Check className="h-4 w-4" />
                   {t.finances.saveCategory}
-                </Button>
+                </LoadingButton>
               </form>
             </DialogContent>
           </Dialog>
@@ -886,57 +1041,87 @@ export function FinancesView() {
                     onChange={(event) => setMergeNewName(event.target.value)}
                   />
                 </div>
-                <Button type="submit" className="w-full" disabled={selectedCategoryIds.size < 2 || (!mergeTargetId && !mergeNewName.trim())}>
+                <LoadingButton
+                  type="submit"
+                  className="w-full"
+                  disabled={selectedCategoryIds.size < 2 || (!mergeTargetId && !mergeNewName.trim())}
+                  loading={mergeCategoryAction.loading}
+                  success={mergeCategoryAction.success}
+                  loadingText={t.feedback.merging}
+                >
                   <Check className="h-4 w-4" />
                   {t.finances.mergeSelected}
-                </Button>
+                </LoadingButton>
               </form>
             </DialogContent>
           </Dialog>
         </div>
       </div>
 
-      <section className="grid gap-4 md:grid-cols-4">
+      <section className="grid grid-cols-2 gap-3 md:grid-cols-4 md:gap-4">
         <Card>
-          <CardHeader>
+          <CardHeader className="p-3 md:p-4">
             <CardTitle className="text-sm text-muted-foreground">{t.finances.income}</CardTitle>
           </CardHeader>
-          <CardContent>
-            <p className="text-2xl font-semibold text-emerald-600">{formatMoney(totals.income, displayCurrency, moneyLocale)}</p>
+          <CardContent className="p-3 pt-0 md:p-4 md:pt-0">
+            <p className="text-lg font-semibold text-emerald-600 md:text-2xl">{formatMoney(totals.income, displayCurrency, moneyLocale)}</p>
           </CardContent>
         </Card>
         <Card>
-          <CardHeader>
+          <CardHeader className="p-3 md:p-4">
             <CardTitle className="text-sm text-muted-foreground">{t.finances.expenses}</CardTitle>
           </CardHeader>
-          <CardContent>
-            <p className="text-2xl font-semibold text-rose-600">{formatMoney(totals.expense, displayCurrency, moneyLocale)}</p>
+          <CardContent className="p-3 pt-0 md:p-4 md:pt-0">
+            <p className="text-lg font-semibold text-rose-600 md:text-2xl">{formatMoney(totals.expense, displayCurrency, moneyLocale)}</p>
           </CardContent>
         </Card>
         <Card>
-          <CardHeader>
+          <CardHeader className="p-3 md:p-4">
             <CardTitle className="text-sm text-muted-foreground">{t.finances.net}</CardTitle>
           </CardHeader>
-          <CardContent>
-            <p className="text-2xl font-semibold text-neutral-900 dark:text-neutral-100">
+          <CardContent className="p-3 pt-0 md:p-4 md:pt-0">
+            <p className="text-lg font-semibold text-neutral-900 dark:text-neutral-100 md:text-2xl">
               {formatMoney(totals.income - totals.expense, displayCurrency, moneyLocale)}
             </p>
           </CardContent>
         </Card>
         <Card>
-          <CardHeader>
+          <CardHeader className="p-3 md:p-4">
             <CardTitle className="text-sm text-muted-foreground">{t.finances.movements}</CardTitle>
           </CardHeader>
-          <CardContent>
-            <p className="text-2xl font-semibold text-neutral-900 dark:text-neutral-100">
+          <CardContent className="p-3 pt-0 md:p-4 md:pt-0">
+            <p className="text-lg font-semibold text-neutral-900 dark:text-neutral-100 md:text-2xl">
               {formatMoney(totals.transfers, displayCurrency, moneyLocale)}
             </p>
           </CardContent>
         </Card>
       </section>
 
+      <details className="rounded-lg border bg-card md:hidden">
+        <summary className="flex cursor-pointer list-none items-center justify-between px-3 py-3 text-sm font-semibold">
+          <span>▸ {t.dashboard.showCharts}</span>
+        </summary>
+        <div className="h-56 border-t p-3">
+          {expenseChart.length ? (
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={expenseChart}>
+                <CartesianGrid strokeDasharray="3 3" className="stroke-border" />
+                <XAxis dataKey="date" tickLine={false} axisLine={false} fontSize={10} />
+                <YAxis tickLine={false} axisLine={false} fontSize={10} />
+                <Tooltip formatter={(value) => formatMoney(Number(value), displayCurrency, moneyLocale)} />
+                <Bar dataKey="amount" fill="#737373" radius={[6, 6, 0, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          ) : (
+            <p className="rounded-lg border border-dashed py-10 text-center text-sm text-muted-foreground">
+              {t.finances.noExpensesChart}
+            </p>
+          )}
+        </div>
+      </details>
+
       <section className="grid gap-4 xl:grid-cols-[1fr_0.8fr]">
-        <Card>
+        <Card className="hidden md:block">
           <CardHeader>
             <CardTitle>{t.finances.expenseChart}</CardTitle>
           </CardHeader>
@@ -959,23 +1144,163 @@ export function FinancesView() {
           </CardContent>
         </Card>
 
-        <Card>
-          <CardHeader className="gap-3">
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <CardTitle>{t.finances.categories}</CardTitle>
+        <details className="rounded-lg border bg-card md:hidden">
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-3 text-sm font-semibold">
+            <span>▸ {t.finances.categories}</span>
+            <span className="text-xs font-normal text-muted-foreground">{visibleCategories.length}</span>
+          </summary>
+          <div className="space-y-2 border-t p-2">
+            <div className="flex gap-2">
+              <Button variant="outline" size="sm" className="h-9 flex-1" onClick={() => setCategoryCreateOpen(true)}>
+                <Plus className="h-4 w-4" />
+                {t.common.add}
+              </Button>
               <Button
                 variant="outline"
                 size="sm"
+                className="h-9 flex-1"
                 disabled={selectedCategoryIds.size < 2}
-                onClick={() => {
-                  const ids = Array.from(selectedCategoryIds);
-                  openMergeFor(ids);
-                }}
+                onClick={() => openMergeFor(Array.from(selectedCategoryIds))}
               >
-                {t.finances.mergeCategories}
+                {t.finances.merge}
               </Button>
             </div>
-            <div className="grid gap-2 md:grid-cols-[minmax(0,1fr)_150px]">
+            <details className="rounded-md border bg-background/50 p-2">
+              <summary className="cursor-pointer text-sm font-medium">{t.finances.filters}</summary>
+              <div className="mt-2 grid gap-2">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    className="h-9 pl-9 text-sm"
+                    value={categorySearch}
+                    placeholder={t.finances.searchCategories}
+                    onChange={(event) => setCategorySearch(event.target.value)}
+                  />
+                </div>
+                <select
+                  className="h-9 rounded-md border bg-background px-3 text-sm"
+                  value={categoryFilter}
+                  onChange={(event) => setCategoryFilter(event.target.value as CategoryFilter)}
+                >
+                  <option value="all">{t.finances.categoryFilterAll}</option>
+                  <option value="income">{t.finances.income}</option>
+                  <option value="expense">{t.finances.expenses}</option>
+                  <option value="unused">{t.finances.categoryFilterUnused}</option>
+                  <option value="duplicates">{t.finances.categoryFilterDuplicates}</option>
+                </select>
+              </div>
+            </details>
+            <div className="max-h-[44vh] space-y-1 overflow-y-auto pr-1">
+              {visibleCategories.length ? (
+                visibleCategories.map((category) => {
+                  const count = categoryStats.get(category.id) ?? 0;
+                  const selected = selectedCategoryIds.has(category.id);
+                  return (
+                    <div
+                      key={category.id}
+                      className={cn(
+                        "grid grid-cols-[18px_minmax(0,1fr)_56px_26px_54px] items-center gap-1.5 rounded-md border bg-secondary/35 px-2 py-1 text-xs",
+                        selected && "border-primary bg-primary/10"
+                      )}
+                    >
+                      <input
+                        type="checkbox"
+                        className="h-3.5 w-3.5 accent-foreground"
+                        checked={selected}
+                        aria-label={t.finances.selectCategory}
+                        onChange={() => toggleCategorySelection(category.id)}
+                      />
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span
+                          className="h-2 w-2 shrink-0 rounded-full ring-1 ring-white/20"
+                          style={{ backgroundColor: category.color }}
+                        />
+                        <span className="truncate font-medium">{category.name}</span>
+                      </div>
+                      <Badge variant={category.type === "income" ? "success" : "danger"} className="justify-center px-1 text-[10px]">
+                        {t.labels.transactionType[category.type]}
+                      </Badge>
+                      <span className="text-right text-muted-foreground">{count}</span>
+                      <div className="flex justify-end gap-0.5">
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-6 w-6"
+                          title={t.finances.editCategory}
+                          onClick={() => openEditCategory(category)}
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-6 w-6"
+                          title={t.finances.deleteCategory}
+                          onClick={() => deleteCategory(category)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })
+              ) : (
+                <p className="rounded-lg border border-dashed py-8 text-center text-sm text-muted-foreground">
+                  {t.finances.noCategories}
+                </p>
+              )}
+            </div>
+          </div>
+        </details>
+
+        <Card className="hidden md:block">
+          <CardHeader className="gap-3 p-3 md:p-6">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <CardTitle>{t.finances.categories}</CardTitle>
+              <div className="flex gap-2">
+                <Button variant="outline" size="sm" className="md:hidden" onClick={() => setCategoryCreateOpen(true)}>
+                  <Plus className="h-4 w-4" />
+                  {t.common.add}
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={selectedCategoryIds.size < 2}
+                  onClick={() => {
+                    const ids = Array.from(selectedCategoryIds);
+                    openMergeFor(ids);
+                  }}
+                >
+                  {t.finances.mergeCategories}
+                </Button>
+              </div>
+            </div>
+            <details className="rounded-md border bg-background/50 p-2 md:hidden">
+              <summary className="cursor-pointer text-sm font-medium">{t.finances.filters}</summary>
+              <div className="mt-3 grid gap-2">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    className="pl-9"
+                    value={categorySearch}
+                    placeholder={t.finances.searchCategories}
+                    onChange={(event) => setCategorySearch(event.target.value)}
+                  />
+                </div>
+                <select
+                  className="h-10 rounded-md border bg-background px-3 text-sm"
+                  value={categoryFilter}
+                  onChange={(event) => setCategoryFilter(event.target.value as CategoryFilter)}
+                >
+                  <option value="all">{t.finances.categoryFilterAll}</option>
+                  <option value="income">{t.finances.income}</option>
+                  <option value="expense">{t.finances.expenses}</option>
+                  <option value="unused">{t.finances.categoryFilterUnused}</option>
+                  <option value="duplicates">{t.finances.categoryFilterDuplicates}</option>
+                </select>
+              </div>
+            </details>
+            <div className="hidden gap-2 md:grid md:grid-cols-[minmax(0,1fr)_150px]">
               <div className="relative">
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
                 <Input
@@ -998,8 +1323,8 @@ export function FinancesView() {
               </select>
             </div>
           </CardHeader>
-          <CardContent className="space-y-4">
-            <form className="grid gap-2 md:grid-cols-[minmax(0,1fr)_132px_38px] md:items-center" onSubmit={createCategory}>
+          <CardContent className="space-y-3 p-3 pt-0 md:space-y-4 md:p-6 md:pt-0">
+            <form className="hidden gap-2 md:grid md:grid-cols-[minmax(0,1fr)_132px_38px] md:items-center" onSubmit={createCategory}>
               <Input
                 aria-label={t.finances.categoryName}
                 placeholder={t.finances.categoryPlaceholder}
@@ -1027,7 +1352,7 @@ export function FinancesView() {
               </Button>
             </form>
             {duplicateSuggestions.length ? (
-              <div className="space-y-2 rounded-md border bg-background/60 p-3">
+              <div className="hidden space-y-2 rounded-md border bg-background/60 p-3 md:block">
                 <p className="text-xs font-medium text-muted-foreground">{t.finances.duplicateSuggestions}</p>
                 {duplicateSuggestions.map((group) => (
                   <div key={group.map((category) => category.id).join("-")} className="flex flex-wrap items-center gap-2 text-xs">
@@ -1039,7 +1364,7 @@ export function FinancesView() {
                 ))}
               </div>
             ) : null}
-            <div className="max-h-80 space-y-1 overflow-y-auto pr-1">
+            <div className="max-h-[54vh] space-y-1 overflow-y-auto pr-1 md:max-h-80">
               {visibleCategories.length ? (
                 visibleCategories.map((category) => {
                   const count = categoryStats.get(category.id) ?? 0;
@@ -1048,7 +1373,7 @@ export function FinancesView() {
                     <div
                       key={category.id}
                       className={cn(
-                        "grid grid-cols-[22px_minmax(0,1fr)_74px_48px_92px] items-center gap-2 rounded-md border bg-secondary/35 px-2 py-1.5 text-xs",
+                        "grid grid-cols-[22px_minmax(0,1fr)_64px_30px_66px] items-center gap-2 rounded-md border bg-secondary/35 px-2 py-1.5 text-xs md:grid-cols-[22px_minmax(0,1fr)_74px_48px_92px]",
                         selected && "border-primary bg-primary/10"
                       )}
                     >
@@ -1074,7 +1399,7 @@ export function FinancesView() {
                         <Button
                           variant="ghost"
                           size="icon"
-                          className="h-7 w-7"
+                          className="hidden h-7 w-7 md:inline-flex"
                           title={t.finances.mergeCategories}
                           onClick={() => openMergeFor(Array.from(new Set([...Array.from(selectedCategoryIds), category.id])))}
                         >
@@ -1113,21 +1438,81 @@ export function FinancesView() {
       </section>
 
       <Card>
-        <CardHeader className="space-y-4">
-          <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+        <CardHeader className="space-y-3 p-3 md:space-y-4 md:p-6">
+          <div className="flex items-center justify-between gap-3">
             <div>
               <CardTitle>{t.finances.transactions}</CardTitle>
-              <p className="mt-1 text-sm text-muted-foreground">
-                {t.finances.operationColumns} · {t.finances.shownOperations(filteredTransactions.length)}
-              </p>
+              <p className="mt-1 text-xs text-muted-foreground">{t.finances.shownOperations(filteredTransactions.length)}</p>
             </div>
-            <Button variant="outline" onClick={addOperationColumn} disabled={!nextOperationColumn}>
-              <Plus className="h-4 w-4" />
-              {t.finances.addOperationColumn}
-            </Button>
+            <div className="flex gap-2">
+              <Button className="hidden md:inline-flex" variant="outline" onClick={addOperationColumn} disabled={!nextOperationColumn}>
+                <Plus className="h-4 w-4" />
+                {t.finances.addOperationColumn}
+              </Button>
+            </div>
           </div>
-          <div className="grid gap-2 md:grid-cols-[minmax(0,1fr)_140px_160px_160px_150px_132px_auto]">
-            <div className="relative">
+          <details className="rounded-md border bg-background/50 p-2 md:hidden">
+            <summary className="cursor-pointer text-sm font-medium">{t.finances.filters}</summary>
+            <div className="mt-3 grid gap-2">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  className="pl-9"
+                  value={searchQuery}
+                  placeholder={t.finances.searchTransactions}
+                  aria-label={t.finances.searchTransactions}
+                  onChange={(event) => setSearchQuery(event.target.value)}
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  className="h-10 rounded-md border bg-background px-3 text-sm"
+                  value={typeFilter}
+                  onChange={(event) => setTypeFilter(event.target.value as TransactionType | "all")}
+                  aria-label={t.finances.type}
+                >
+                  {transactionTypes.map((item) => (
+                    <option key={item} value={item}>
+                      {t.labels.transactionType[item]}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  className="h-10 rounded-md border bg-background px-3 text-sm"
+                  value={transactionCategoryFilter}
+                  onChange={(event) => setTransactionCategoryFilter(event.target.value)}
+                  aria-label={t.finances.category}
+                >
+                  <option value="all">{t.finances.categoryFilterAll}</option>
+                  {categoriesByUsage.map((category) => (
+                    <option key={category.id} value={category.id}>
+                      {category.name} · {categoryStats.get(category.id) ?? 0}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <DateFilterField label={t.finances.dateFrom} value={dateFrom} onChange={setDateFrom} />
+                <DateFilterField label={t.finances.dateTo} value={dateTo} onChange={setDateTo} />
+              </div>
+              <Button
+                variant="outline"
+                disabled={!searchQuery && !dateFrom && !dateTo && typeFilter === "all" && transactionCategoryFilter === "all"}
+                onClick={() => {
+                  setSearchQuery("");
+                  setDateFrom("");
+                  setDateTo("");
+                  setTypeFilter("all");
+                  setTransactionCategoryFilter("all");
+                }}
+              >
+                <X className="h-4 w-4" />
+                {t.finances.clearFilters}
+              </Button>
+            </div>
+          </details>
+          <div className="hidden gap-2 md:flex md:flex-wrap md:items-center">
+            <div className="relative min-w-[260px] flex-1">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input
                 className="pl-9"
@@ -1138,7 +1523,7 @@ export function FinancesView() {
               />
             </div>
             <select
-              className="h-10 rounded-md border bg-background px-3 text-sm"
+              className="h-10 w-[140px] rounded-md border bg-background px-3 text-sm"
               value={typeFilter}
               onChange={(event) => setTypeFilter(event.target.value as TransactionType | "all")}
               aria-label={t.finances.type}
@@ -1150,7 +1535,7 @@ export function FinancesView() {
               ))}
             </select>
             <select
-              className="h-10 rounded-md border bg-background px-3 text-sm"
+              className="h-10 w-[160px] rounded-md border bg-background px-3 text-sm"
               value={transactionCategoryFilter}
               onChange={(event) => setTransactionCategoryFilter(event.target.value)}
               aria-label={t.finances.category}
@@ -1162,20 +1547,10 @@ export function FinancesView() {
                 </option>
               ))}
             </select>
-            <Input
-              type="date"
-              value={dateFrom}
-              aria-label={t.finances.dateFrom}
-              onChange={(event) => setDateFrom(event.target.value)}
-            />
-            <Input
-              type="date"
-              value={dateTo}
-              aria-label={t.finances.dateTo}
-              onChange={(event) => setDateTo(event.target.value)}
-            />
+            <DateFilterField className="w-[172px]" label={t.finances.dateFrom} value={dateFrom} onChange={setDateFrom} />
+            <DateFilterField className="w-[172px]" label={t.finances.dateTo} value={dateTo} onChange={setDateTo} />
             <select
-              className="h-10 rounded-md border bg-background px-3 text-sm"
+              className="h-10 w-[132px] rounded-md border bg-background px-3 text-sm"
               value={density}
               onChange={(event) => setDensity(event.target.value as Density)}
               aria-label={t.finances.density}
@@ -1185,6 +1560,7 @@ export function FinancesView() {
             </select>
             <Button
               variant="outline"
+              className="h-10"
               disabled={!searchQuery && !dateFrom && !dateTo && typeFilter === "all" && transactionCategoryFilter === "all"}
               onClick={() => {
                 setSearchQuery("");
@@ -1204,9 +1580,92 @@ export function FinancesView() {
           {loading ? (
             <p className="text-sm text-muted-foreground">{t.finances.loading}</p>
           ) : transactions.length ? (
+            <>
+            <div className="space-y-3 md:hidden">
+              <div className="flex gap-2 overflow-x-auto pb-1">
+                {operationColumns.map((tab) => {
+                  const tabTransactions = operationsByColumn[tab];
+                  const tabTotal = tabTransactions.reduce(
+                    (sum, transaction) => sum + toNumber(transaction.converted_amount ?? transaction.amount),
+                    0
+                  );
+                  return (
+                    <Button
+                      key={tab}
+                      variant={mobileOperationTab === tab ? "default" : "outline"}
+                      size="sm"
+                      className="h-9 shrink-0 px-3 text-xs"
+                      onClick={() => setMobileOperationTab(tab)}
+                    >
+                      {operationColumnTitle(tab)} · {formatMoney(tabTotal, displayCurrency, moneyLocale)}
+                    </Button>
+                  );
+                })}
+              </div>
+              <div key={mobileOperationTab} className="space-y-1 animate-in fade-in slide-in-from-bottom-1 duration-150">
+                {operationsByColumn[mobileOperationTab].length ? (
+                  <>
+                  {operationsByColumn[mobileOperationTab].slice(0, mobileVisibleCounts[mobileOperationTab] ?? MOBILE_PAGE_SIZE).map((transaction) => {
+                    const categoryName =
+                      categoryById.get(transaction.category_id ?? -1)?.name ??
+                      transaction.category?.name ??
+                      t.finances.uncategorized;
+                    const description = transaction.description?.trim() || transaction.title;
+                    const signedAmount =
+                      transaction.type === "expense"
+                        ? `-${formatMoney(transaction.amount, transaction.currency, moneyLocale)}`
+                        : transaction.type === "income"
+                          ? `+${formatMoney(transaction.amount, transaction.currency, moneyLocale)}`
+                          : formatMoney(transaction.amount, transaction.currency, moneyLocale);
+                    return (
+                      <article key={transaction.id} className="grid grid-cols-[54px_minmax(0,1fr)_auto_52px] items-center gap-1.5 rounded-md border bg-card px-2 py-1.5 text-xs">
+                        <Badge variant={operationBadgeVariant(transaction.type)} className="justify-center px-1 text-[10px]">
+                          {t.labels.transactionType[transaction.type]}
+                        </Badge>
+                        <div className="min-w-0">
+                          <p className="truncate font-semibold">{categoryName}</p>
+                          <p className="truncate text-[11px] text-muted-foreground">
+                            {format(new Date(transaction.date), t.common.dateShortYear, { locale: dateLocale })}
+                            {description && description !== categoryName ? ` · ${description}` : ""}
+                          </p>
+                        </div>
+                        <p
+                          className={cn(
+                            "whitespace-nowrap text-right font-semibold",
+                            transaction.type === "income" && "text-emerald-600",
+                            transaction.type === "expense" && "text-rose-600",
+                            transaction.type === "transfer" && "text-[#EFBF04]"
+                          )}
+                        >
+                          {signedAmount}
+                        </p>
+                        <div className="flex justify-end gap-0.5">
+                          <Button variant="ghost" size="icon" className="h-6 w-6" title={t.finances.editTransaction} onClick={() => openEditTransaction(transaction)}>
+                            <Pencil className="h-3.5 w-3.5" />
+                          </Button>
+                          <Button variant="ghost" size="icon" className="h-6 w-6" title={t.finances.deleteTransaction} onClick={() => deleteTransaction(transaction.id)}>
+                            <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                          </Button>
+                        </div>
+                      </article>
+                    );
+                  })}
+                  {operationsByColumn[mobileOperationTab].length > (mobileVisibleCounts[mobileOperationTab] ?? MOBILE_PAGE_SIZE) ? (
+                    <Button variant="outline" size="sm" className="mt-2 w-full" onClick={() => showMoreMobile(mobileOperationTab)}>
+                      {t.finances.showMore}
+                    </Button>
+                  ) : null}
+                  </>
+                ) : (
+                  <p className="rounded-lg border border-dashed py-10 text-center text-sm text-muted-foreground">
+                    {t.finances.noMatches}
+                  </p>
+                )}
+              </div>
+            </div>
             <div
               className={cn(
-                "grid gap-4",
+                "hidden gap-4 md:grid",
                 operationColumns.length === 2 && "xl:grid-cols-2",
                 operationColumns.length === 3 && "xl:grid-cols-3",
                 operationColumns.length >= 4 && "xl:grid-cols-4"
@@ -1348,6 +1807,7 @@ export function FinancesView() {
                 );
               })}
             </div>
+            </>
           ) : (
             <p className="rounded-lg border border-dashed py-10 text-center text-sm text-muted-foreground">
               {t.finances.noMatches}

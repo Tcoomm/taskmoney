@@ -98,34 +98,36 @@ export function DebtsView() {
   function DebtList({ title, items }: { title: string; items: Debt[] }) {
     return (
       <Card>
-        <CardHeader>
-          <CardTitle>{title}</CardTitle>
+        <CardHeader className="p-3 md:p-6">
+          <CardTitle className="text-base md:text-lg">{title}</CardTitle>
         </CardHeader>
-        <CardContent className="space-y-3">
+        <CardContent className="space-y-2 p-3 pt-0 md:space-y-3 md:p-6 md:pt-0">
           {items.length ? (
             items.map((debt) => (
-              <div key={debt.id} className="rounded-lg border p-4">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
+              <div key={debt.id} className="rounded-md border bg-card/70 p-2.5 md:p-4">
+                <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2">
+                  <div className="min-w-0">
                     <p className="font-medium">{debt.person_name}</p>
-                    <p className="mt-1 text-sm text-muted-foreground">
+                    <p className="mt-0.5 text-xs text-muted-foreground md:text-sm">
                       {debt.due_date ? format(new Date(debt.due_date), t.common.dateFull, { locale: dateLocale }) : t.common.noDueDate}
                     </p>
                   </div>
                   <div className="text-right">
-                    <p className="font-semibold">{formatMoney(debt.amount, "RUB", moneyLocale)}</p>
-                    <Badge variant={debt.status === "active" ? "warning" : "success"}>{t.labels.debtStatus[debt.status]}</Badge>
+                    <p className="whitespace-nowrap text-sm font-semibold md:text-base">{formatMoney(debt.amount, "RUB", moneyLocale)}</p>
+                    <Badge className="mt-1 px-1.5 text-[10px] md:text-xs" variant={debt.status === "active" ? "warning" : "success"}>
+                      {t.labels.debtStatus[debt.status]}
+                    </Badge>
                   </div>
                 </div>
-                {debt.description ? <p className="mt-3 text-sm text-muted-foreground">{debt.description}</p> : null}
-                <div className="mt-4 flex justify-end gap-2">
+                {debt.description ? <p className="mt-1 truncate text-xs text-muted-foreground md:mt-3 md:text-sm">{debt.description}</p> : null}
+                <div className="mt-2 flex justify-end gap-1 md:mt-4 md:gap-2">
                   {debt.status === "active" ? (
-                    <Button variant="outline" size="sm" onClick={() => closeDebt(debt)}>
+                    <Button className="h-8 px-2 text-xs md:h-9 md:px-3 md:text-sm" variant="outline" size="sm" onClick={() => closeDebt(debt)}>
                       <Check className="h-4 w-4" />
                       {t.debts.close}
                     </Button>
                   ) : null}
-                  <Button variant="ghost" size="icon" title={t.debts.deleteDebt} onClick={() => deleteDebt(debt.id)}>
+                  <Button className="h-8 w-8 md:h-9 md:w-9" variant="ghost" size="icon" title={t.debts.deleteDebt} onClick={() => deleteDebt(debt.id)}>
                     <Trash2 className="h-4 w-4 text-destructive" />
                   </Button>
                 </div>
@@ -142,11 +144,11 @@ export function DebtsView() {
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4 md:space-y-6">
       <div className="flex flex-col justify-between gap-3 md:flex-row md:items-end">
         <div>
-          <h1 className="text-2xl font-semibold tracking-normal">{t.debts.title}</h1>
-          <p className="mt-1 text-sm text-muted-foreground">{t.debts.subtitle}</p>
+          <h1 className="text-xl font-semibold tracking-normal md:text-2xl">{t.debts.title}</h1>
+          <p className="mt-1 hidden text-sm text-muted-foreground md:block">{t.debts.subtitle}</p>
         </div>
         <Dialog open={open} onOpenChange={setOpen}>
           <DialogTrigger asChild>
@@ -195,21 +197,21 @@ export function DebtsView() {
         </Dialog>
       </div>
 
-      <section className="grid gap-4 md:grid-cols-2">
+      <section className="grid grid-cols-2 gap-3 md:gap-4">
         <Card>
-          <CardHeader>
+          <CardHeader className="p-3 md:p-6">
             <CardTitle className="text-sm text-muted-foreground">{t.debts.owedToMe}</CardTitle>
           </CardHeader>
-          <CardContent>
-            <p className="text-2xl font-semibold text-emerald-600">{formatMoney(totals.owesMe, "RUB", moneyLocale)}</p>
+          <CardContent className="p-3 pt-0 md:p-6 md:pt-0">
+            <p className="text-lg font-semibold text-emerald-600 md:text-2xl">{formatMoney(totals.owesMe, "RUB", moneyLocale)}</p>
           </CardContent>
         </Card>
         <Card>
-          <CardHeader>
+          <CardHeader className="p-3 md:p-6">
             <CardTitle className="text-sm text-muted-foreground">{t.debts.iOwe}</CardTitle>
           </CardHeader>
-          <CardContent>
-            <p className="text-2xl font-semibold text-rose-600">{formatMoney(totals.iOwe, "RUB", moneyLocale)}</p>
+          <CardContent className="p-3 pt-0 md:p-6 md:pt-0">
+            <p className="text-lg font-semibold text-rose-600 md:text-2xl">{formatMoney(totals.iOwe, "RUB", moneyLocale)}</p>
           </CardContent>
         </Card>
       </section>

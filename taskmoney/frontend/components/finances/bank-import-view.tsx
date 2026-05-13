@@ -9,14 +9,18 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { LoadingButton } from "@/components/ui/loading-button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useToast } from "@/components/ui/toast";
 import { buildPreview, parseBankFile, summarizePreview } from "@/lib/bank-import/parser";
 import type { ExcelBlockDiagnostic, ParsedBankRow, RawBankRow } from "@/lib/bank-import/types";
 import { api } from "@/lib/api";
 import { BASE_CURRENCIES } from "@/lib/currency";
+import { exportTransactionsToExcel, type ExcelExportMethod } from "@/lib/excel-export";
 import { useI18n } from "@/lib/i18n";
 import { storage } from "@/lib/storage";
 import type { Account, Category, CurrencyCode, ExchangeRates } from "@/lib/types";
+import { useAsyncAction } from "@/lib/use-async-action";
 import { formatMoney } from "@/lib/utils";
 
 const DEFAULT_IMPORT_ACCOUNT_NAME = "Основной счёт";
@@ -41,6 +45,7 @@ function diagnosticFormatLabel(format: ExcelBlockDiagnostic["format"], t: Return
 
 export function BankImportView() {
   const { moneyLocale, t } = useI18n();
+  const toast = useToast();
   const [importType, setImportType] = useState<"backup" | "excel">("excel");
   const [account, setAccount] = useState<Account | null>(null);
   const [categories, setCategories] = useState<Category[]>([]);
@@ -58,6 +63,16 @@ export function BankImportView() {
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [alreadyImported, setAlreadyImported] = useState(false);
+  const exportJsonAction = useAsyncAction<void>();
+  const importJsonAction = useAsyncAction<void>();
+  const exportExcelAction = useAsyncAction<ExcelExportMethod>();
+  const importExcelAction = useAsyncAction<unknown>();
+  const actionBusy =
+    busy ||
+    exportJsonAction.loading ||
+    importJsonAction.loading ||
+    exportExcelAction.loading ||
+    importExcelAction.loading;
 
   const loadData = useCallback(async () => {
     const [nextAccounts, nextCategories, nextTransactions, currencySettings] = await Promise.all([
@@ -145,9 +160,8 @@ export function BankImportView() {
       setStatus(t.finances.missingRate);
       return;
     }
-    setBusy(true);
-    setStatus("");
-    try {
+    await importExcelAction.run(async () => {
+      setStatus("");
       const result = await api.bankImports.commit({
         bankName: "Excel",
         accountId: account.id,
@@ -166,39 +180,65 @@ export function BankImportView() {
       setFileName("");
       setFileHash("");
       await loadData();
-    } catch (error) {
+      toast.success(t.feedback.importCompleted);
+      return result;
+    }).catch((error) => {
       setStatus(error instanceof Error ? error.message : t.finances.loadError);
-    } finally {
-      setBusy(false);
-    }
+      toast.error(t.feedback.importFailed);
+    });
   }
 
   async function exportBackup() {
     if (!window.confirm(t.controls.sensitiveExportWarning)) return;
-    const json = await storage.exportJson();
-    const blob = new Blob([json], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `taskmoney-${new Date().toISOString().slice(0, 10)}.json`;
-    link.click();
-    URL.revokeObjectURL(url);
+    await exportJsonAction.run(async () => {
+      const json = await storage.exportJson();
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `taskmoney-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      toast.success(t.feedback.jsonExported);
+    }).catch(() => toast.error(t.feedback.exportFailed));
+  }
+
+  async function exportExcel() {
+    await exportExcelAction.run(async () => {
+      const method = await exportTransactionsToExcel(transactions, categories, {
+        income: t.finances.income,
+        expenses: t.finances.expenses,
+        movements: t.finances.movements,
+        date: t.finances.date,
+        category: t.finances.category,
+        amount: t.finances.amount,
+        currency: t.finances.currency,
+        description: t.finances.description,
+        uncategorized: t.finances.uncategorized
+      });
+      toast.success(t.feedback.excelExported, method === "download" ? undefined : t.feedback.mobileFileReady);
+      return method;
+    }).catch(() => {
+      setStatus(t.controls.actionFailed);
+      toast.error(t.feedback.excelExportFailed);
+    });
   }
 
   async function importBackup(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     if (!file) return;
-    setBusy(true);
-    setStatus("");
-    try {
+    await importJsonAction.run(async () => {
+      setStatus("");
       await storage.importJson(await file.text());
       setStatus(t.importPage.backupImported);
-      window.location.reload();
-    } catch (error) {
+      toast.success(t.feedback.importCompleted);
+      window.setTimeout(() => window.location.reload(), 700);
+    }).catch((error) => {
       setStatus(error instanceof Error ? error.message : t.controls.actionFailed);
-    } finally {
-      setBusy(false);
-    }
+      toast.error(t.feedback.importFailed);
+    });
   }
 
   return (
@@ -215,10 +255,17 @@ export function BankImportView() {
           <p className="mt-1 text-sm text-muted-foreground">{t.importPage.subtitle}</p>
         </div>
         {importType === "excel" ? (
-          <Button disabled={!preview.length || busy || preview.every((row) => row.status === "error" || row.status === "duplicate")} onClick={confirmImport}>
+          <LoadingButton
+            className="fixed inset-x-3 bottom-3 z-30 shadow-xl md:static md:inset-auto md:shadow-none"
+            disabled={!preview.length || actionBusy || preview.every((row) => row.status === "error" || row.status === "duplicate")}
+            loading={importExcelAction.loading}
+            success={importExcelAction.success}
+            loadingText={t.feedback.importing}
+            onClick={confirmImport}
+          >
             <Check className="h-4 w-4" />
             {t.finances.confirmImport}
-          </Button>
+          </LoadingButton>
         ) : null}
       </div>
 
@@ -244,14 +291,21 @@ export function BankImportView() {
           <CardContent className="space-y-4">
             <p className="text-sm text-muted-foreground">{t.importPage.backupDescription}</p>
             <div className="flex flex-wrap gap-2">
-              <Button variant="outline" disabled={busy} onClick={exportBackup}>
+              <LoadingButton
+                variant="outline"
+                disabled={actionBusy}
+                loading={exportJsonAction.loading}
+                success={exportJsonAction.success}
+                loadingText={t.feedback.exporting}
+                onClick={exportBackup}
+              >
                 <Download className="h-4 w-4" />
                 {t.controls.exportJson}
-              </Button>
+              </LoadingButton>
               <Label className="inline-flex h-10 cursor-pointer items-center justify-center gap-2 rounded-md border bg-background px-4 py-2 text-sm font-medium hover:bg-muted">
                 <Upload className="h-4 w-4" />
-                {t.controls.importJson}
-                <Input type="file" accept="application/json,.json" className="hidden" onChange={importBackup} />
+                {importJsonAction.loading ? t.feedback.importing : t.controls.importJson}
+                <Input type="file" accept="application/json,.json" className="hidden" disabled={actionBusy} onChange={importBackup} />
               </Label>
             </div>
             {status ? <p className="rounded-md border bg-card px-3 py-2 text-sm text-muted-foreground">{status}</p> : null}
@@ -264,11 +318,27 @@ export function BankImportView() {
               <CardTitle>{t.importPage.excelTransactions}</CardTitle>
             </CardHeader>
             <CardContent className="space-y-5">
-              <p className="max-w-3xl text-sm leading-6 text-muted-foreground">{t.importPage.excelDescription}</p>
+              <p className="max-w-3xl text-sm leading-6 text-muted-foreground md:block">{t.importPage.excelDescription}</p>
+              <div className="flex flex-wrap gap-2 rounded-md border bg-background/60 p-3">
+                <LoadingButton
+                  variant="outline"
+                  disabled={actionBusy || !transactions.length}
+                  loading={exportExcelAction.loading}
+                  success={exportExcelAction.success}
+                  loadingText={t.feedback.exporting}
+                  onClick={exportExcel}
+                >
+                  <Download className="h-4 w-4" />
+                  {t.finances.exportExcel}
+                </LoadingButton>
+                <p className="text-sm text-muted-foreground">
+                  {t.finances.shownOperations(transactions.length)}
+                </p>
+              </div>
               <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_220px] lg:items-start">
                 <div className="space-y-2">
                   <Label>{t.importPage.uploadExcel}</Label>
-                  <Input type="file" accept=".xlsx,.xls,.csv,text/csv" disabled={busy} onChange={loadFile} />
+                  <Input type="file" accept=".xlsx,.xls,.csv,text/csv" disabled={actionBusy} onChange={loadFile} />
                   <p className="text-xs text-muted-foreground">{t.importPage.excelOnly}</p>
                 </div>
                 <div className="space-y-2">
@@ -365,7 +435,7 @@ export function BankImportView() {
             </Card>
           ) : null}
 
-          <section className="grid gap-4 md:grid-cols-5">
+          <section className="grid grid-cols-2 gap-3 md:grid-cols-5 md:gap-4">
             <Card>
               <CardHeader>
                 <CardTitle className="text-sm text-muted-foreground">{t.importPage.foundIncome}</CardTitle>
@@ -472,7 +542,7 @@ export function BankImportView() {
               )}
             </CardContent>
           </Card>
-          {busy ? (
+          {actionBusy ? (
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               <RefreshCcw className="h-4 w-4 animate-spin" />
               {t.finances.loading}

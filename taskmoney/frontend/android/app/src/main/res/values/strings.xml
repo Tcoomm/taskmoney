@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">TaskMoney</string>
+    <string name="title_activity_main">TaskMoney</string>
+    <string name="package_name">app.taskmoney.mobile</string>
+    <string name="custom_url_scheme">app.taskmoney.mobile</string>
+</resources>

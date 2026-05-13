@@ -4,17 +4,13 @@ import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "re
 import { format } from "date-fns";
 import type { Locale } from "date-fns";
 import { AlertTriangle, Eye, Plus, RefreshCcw, ShieldCheck, Trash2 } from "lucide-react";
-import {
-  Bar,
-  BarChart,
-  CartesianGrid,
-  Cell,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis
-} from "recharts";
 
+import {
+  CHART_LABEL_MODE_SETTING_KEY,
+  LabeledDonutChart,
+  normalizeChartLabelMode,
+  type ChartLabelMode
+} from "@/components/charts/labeled-donut-chart";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -28,7 +24,9 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { LoadingButton } from "@/components/ui/loading-button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useToast } from "@/components/ui/toast";
 import { api } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { getStoredSetting, setStoredSetting } from "@/lib/storage/index";
@@ -42,6 +40,7 @@ import type {
   FinancialInsight,
   NetWorthSummary
 } from "@/lib/types";
+import { useAsyncAction } from "@/lib/use-async-action";
 import { cn, formatMoney, toNumber } from "@/lib/utils";
 
 type AssetTab = "overview" | "wallets" | "exchanges" | "insights";
@@ -80,6 +79,7 @@ function networkTotals(balances: AssetBalance[]) {
 }
 
 export function AssetsView() {
+  const toast = useToast();
   const [summary, setSummary] = useState<NetWorthSummary | null>(null);
   const [wallets, setWallets] = useState<CryptoWallet[]>([]);
   const [exchanges, setExchanges] = useState<ExchangeAccount[]>([]);
@@ -90,9 +90,11 @@ export function AssetsView() {
   const [busy, setBusy] = useState(false);
   const [autoRefreshing, setAutoRefreshing] = useState(false);
   const [autoRefreshMs, setAutoRefreshMs] = useState<AutoRefreshMs>(30_000);
+  const [chartLabelMode, setChartLabelMode] = useState<ChartLabelMode>("off");
   const [error, setError] = useState("");
   const refreshInFlight = useRef(false);
   const { dateLocale, moneyLocale, t } = useI18n();
+  const manualRefreshAction = useAsyncAction<boolean>();
   const [walletForm, setWalletForm] = useState({
     label: "",
     address: "",
@@ -129,7 +131,7 @@ export function AssetsView() {
 
   const refreshAll = useCallback(
     async (options: { silent?: boolean } = {}) => {
-      if (refreshInFlight.current) return;
+      if (refreshInFlight.current) return false;
       refreshInFlight.current = true;
       if (options.silent) {
         setAutoRefreshing(true);
@@ -143,8 +145,10 @@ export function AssetsView() {
         setWallets(nextWallets);
         setExchanges(nextExchanges);
         setError("");
+        return true;
       } catch {
         if (!options.silent) setError(t.assets.refreshError);
+        return false;
       } finally {
         refreshInFlight.current = false;
         if (options.silent) {
@@ -157,15 +161,27 @@ export function AssetsView() {
     [t.assets.refreshError]
   );
 
+  async function refreshBalancesManually() {
+    await manualRefreshAction
+      .run(async () => {
+        const ok = await refreshAll();
+        if (!ok) throw new Error(t.assets.refreshError);
+        toast.success(t.feedback.balancesUpdated);
+        return ok;
+      })
+      .catch(() => toast.error(t.assets.refreshError));
+  }
+
   useEffect(() => {
     loadAssets();
   }, [loadAssets]);
 
   useEffect(() => {
     let cancelled = false;
-    async function readAutoRefresh() {
+    async function readSettings() {
       const saved = await getStoredSetting(AUTO_REFRESH_STORAGE_KEY);
       const initialized = await getStoredSetting(AUTO_REFRESH_INITIALIZED_KEY);
+      const savedChartLabelMode = await getStoredSetting(CHART_LABEL_MODE_SETTING_KEY);
       const normalized = saved == null || (saved === "0" && initialized !== "true") ? String(30_000) : saved;
 
       if (normalized !== saved) {
@@ -178,12 +194,15 @@ export function AssetsView() {
       if (!cancelled && AUTO_REFRESH_OPTIONS.includes(parsed as AutoRefreshMs)) {
         setAutoRefreshMs(parsed as AutoRefreshMs);
       }
+      if (!cancelled) {
+        setChartLabelMode(normalizeChartLabelMode(savedChartLabelMode));
+      }
     }
-    readAutoRefresh();
-    window.addEventListener("taskmoney-settings-updated", readAutoRefresh);
+    readSettings();
+    window.addEventListener("taskmoney-settings-updated", readSettings);
     return () => {
       cancelled = true;
-      window.removeEventListener("taskmoney-settings-updated", readAutoRefresh);
+      window.removeEventListener("taskmoney-settings-updated", readSettings);
     };
   }, []);
 
@@ -202,7 +221,7 @@ export function AssetsView() {
     () =>
       summary?.breakdown.map((item) => ({
         name: t.labels.netWorthBreakdown[item.key],
-        amount: toNumber(item.amount),
+        value: Math.abs(toNumber(item.amount)),
         color: item.color
       })) ?? [],
     [summary, t.labels.netWorthBreakdown]
@@ -225,8 +244,10 @@ export function AssetsView() {
       setWalletOpen(false);
       setWalletForm({ label: "", address: "", networks: ["ethereum"] });
       await loadAssets();
+      toast.success(t.feedback.balancesUpdated);
     } catch {
       setError(t.assets.refreshError);
+      toast.error(t.assets.refreshError);
     } finally {
       setBusy(false);
     }
@@ -252,8 +273,10 @@ export function AssetsView() {
         read_only_confirmed: false
       });
       await loadAssets();
+      toast.success(t.feedback.balancesUpdated);
     } catch {
       setError(t.assets.refreshError);
+      toast.error(t.assets.refreshError);
     } finally {
       setBusy(false);
     }
@@ -264,8 +287,10 @@ export function AssetsView() {
     try {
       await api.assets.wallets.refresh(id);
       await loadAssets();
+      toast.success(t.feedback.balancesUpdated);
     } catch {
       setError(t.assets.refreshError);
+      toast.error(t.assets.refreshError);
     } finally {
       setBusy(false);
     }
@@ -276,8 +301,10 @@ export function AssetsView() {
     try {
       await api.assets.exchanges.refresh(id);
       await loadAssets();
+      toast.success(t.feedback.balancesUpdated);
     } catch {
       setError(t.assets.refreshError);
+      toast.error(t.assets.refreshError);
     } finally {
       setBusy(false);
     }
@@ -286,11 +313,13 @@ export function AssetsView() {
   async function deleteWallet(id: number) {
     await api.assets.wallets.delete(id);
     await loadAssets();
+    toast.success(t.feedback.deleted);
   }
 
   async function deleteExchange(id: number) {
     await api.assets.exchanges.delete(id);
     await loadAssets();
+    toast.success(t.feedback.deleted);
   }
 
   function toggleNetwork(network: CryptoNetwork) {
@@ -363,17 +392,24 @@ export function AssetsView() {
             {lastUpdatedLabel(summary.last_updated_at, t.assets.neverUpdated, t.common.dateTime, dateLocale)}
           </Badge>
           {autoRefreshing ? <Badge variant="secondary">{t.assets.refreshing}</Badge> : null}
-          <Button onClick={() => refreshAll()} disabled={busy || autoRefreshing}>
+          <LoadingButton
+            onClick={refreshBalancesManually}
+            disabled={busy || autoRefreshing}
+            loading={manualRefreshAction.loading || busy}
+            success={manualRefreshAction.success}
+            loadingText={t.feedback.updating}
+          >
             <RefreshCcw className="h-4 w-4" />
             {t.assets.refreshBalances}
-          </Button>
+          </LoadingButton>
         </div>
       </div>
 
       <div className="rounded-lg border bg-card p-4">
         <div className="flex gap-3">
           <ShieldCheck className="mt-0.5 h-4 w-4 text-primary" />
-          <p className="text-sm text-muted-foreground">{t.assets.readOnlyDescription}</p>
+          <p className="text-sm text-muted-foreground md:hidden">{t.assets.readOnlyShort}</p>
+          <p className="hidden text-sm text-muted-foreground md:block">{t.assets.readOnlyDescription}</p>
         </div>
       </div>
 
@@ -407,20 +443,13 @@ export function AssetsView() {
               <CardHeader>
                 <CardTitle>{t.assets.breakdown}</CardTitle>
               </CardHeader>
-              <CardContent className="h-80">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={breakdownChart}>
-                    <CartesianGrid strokeDasharray="3 3" className="stroke-border" />
-                    <XAxis dataKey="name" tickLine={false} axisLine={false} fontSize={12} />
-                    <YAxis tickLine={false} axisLine={false} fontSize={12} />
-                    <Tooltip formatter={(value) => formatMoney(Number(value), displayCurrency, moneyLocale)} />
-                    <Bar dataKey="amount" radius={[6, 6, 0, 0]}>
-                      {breakdownChart.map((entry) => (
-                        <Cell key={entry.name} fill={entry.color} />
-                      ))}
-                    </Bar>
-                  </BarChart>
-                </ResponsiveContainer>
+              <CardContent className={chartLabelMode === "off" ? "h-80" : "h-96"}>
+                <LabeledDonutChart
+                  currency={displayCurrency}
+                  data={breakdownChart}
+                  labelMode={chartLabelMode}
+                  locale={moneyLocale}
+                />
               </CardContent>
             </Card>
 
@@ -443,10 +472,10 @@ export function AssetsView() {
                   {t.assets.wallets.add}
                 </Button>
               </DialogTrigger>
-              <DialogContent>
-                <DialogHeader>
+              <DialogContent className="sm:max-w-2xl">
+                <DialogHeader className="pr-10">
                   <DialogTitle>{t.assets.wallets.addTitle}</DialogTitle>
-                  <DialogDescription>{t.assets.wallets.addDescription}</DialogDescription>
+                  <DialogDescription className="hidden sm:block">{t.assets.wallets.addDescription}</DialogDescription>
                 </DialogHeader>
                 <form className="space-y-4" onSubmit={createWallet}>
                   <div className="space-y-2">
@@ -473,10 +502,10 @@ export function AssetsView() {
                       ))}
                     </div>
                   </div>
-                  <Button className="w-full" type="submit" disabled={busy}>
+                  <LoadingButton className="w-full" type="submit" disabled={busy} loading={busy} loadingText={t.feedback.saving}>
                     <Plus className="h-4 w-4" />
                     {t.assets.wallets.save}
-                  </Button>
+                  </LoadingButton>
                 </form>
               </DialogContent>
             </Dialog>
@@ -492,10 +521,10 @@ export function AssetsView() {
                       <p className="mt-1 font-mono text-xs text-muted-foreground">{shortAddress(wallet.address)}</p>
                     </div>
                     <div className="flex flex-wrap gap-2">
-                      <Button variant="outline" size="sm" disabled={busy} onClick={() => refreshWallet(wallet.id)}>
+                      <LoadingButton variant="outline" size="sm" disabled={busy} loading={busy} loadingText={t.feedback.updating} onClick={() => refreshWallet(wallet.id)}>
                         <RefreshCcw className="h-4 w-4" />
                         {t.assets.wallets.refresh}
-                      </Button>
+                      </LoadingButton>
                       <Button variant="ghost" size="icon" title={t.assets.wallets.delete} onClick={() => deleteWallet(wallet.id)}>
                         <Trash2 className="h-4 w-4 text-destructive" />
                       </Button>
@@ -550,10 +579,10 @@ export function AssetsView() {
                   {t.assets.exchanges.add}
                 </Button>
               </DialogTrigger>
-              <DialogContent>
-                <DialogHeader>
+              <DialogContent className="sm:max-w-2xl">
+                <DialogHeader className="pr-10">
                   <DialogTitle>{t.assets.exchanges.addTitle}</DialogTitle>
-                  <DialogDescription>{t.assets.exchanges.addDescription}</DialogDescription>
+                  <DialogDescription className="hidden sm:block">{t.assets.exchanges.addDescription}</DialogDescription>
                 </DialogHeader>
                 <form className="space-y-4" onSubmit={createExchange}>
                   <div className="grid gap-4 sm:grid-cols-2">
@@ -622,13 +651,20 @@ export function AssetsView() {
                     />
                     <span>
                       <span className="block font-medium">{t.assets.exchanges.confirm}</span>
-                      <span className="mt-1 block text-muted-foreground">{t.assets.exchanges.warning}</span>
+                      <span className="mt-1 block text-muted-foreground md:hidden">{t.assets.readOnlyShort}</span>
+                      <span className="mt-1 hidden text-muted-foreground md:block">{t.assets.exchanges.warning}</span>
                     </span>
                   </label>
-                  <Button className="w-full" type="submit" disabled={busy || !exchangeForm.read_only_confirmed}>
+                  <LoadingButton
+                    className="w-full"
+                    type="submit"
+                    disabled={busy || !exchangeForm.read_only_confirmed}
+                    loading={busy}
+                    loadingText={t.feedback.saving}
+                  >
                     <Plus className="h-4 w-4" />
                     {t.assets.exchanges.save}
-                  </Button>
+                  </LoadingButton>
                 </form>
               </DialogContent>
             </Dialog>
@@ -656,10 +692,10 @@ export function AssetsView() {
                       </div>
                     </div>
                     <div className="flex flex-wrap gap-2">
-                      <Button variant="outline" size="sm" disabled={busy} onClick={() => refreshExchange(account.id)}>
+                      <LoadingButton variant="outline" size="sm" disabled={busy} loading={busy} loadingText={t.feedback.updating} onClick={() => refreshExchange(account.id)}>
                         <RefreshCcw className="h-4 w-4" />
                         {t.assets.exchanges.refresh}
-                      </Button>
+                      </LoadingButton>
                       <Button variant="ghost" size="icon" title={t.assets.exchanges.delete} onClick={() => deleteExchange(account.id)}>
                         <Trash2 className="h-4 w-4 text-destructive" />
                       </Button>

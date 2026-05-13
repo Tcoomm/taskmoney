@@ -13,15 +13,19 @@ import {
   Area,
   AreaChart,
   CartesianGrid,
-  Cell,
-  Pie,
-  PieChart,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis
 } from "recharts";
 
+import {
+  CHART_LABEL_MODE_SETTING_KEY,
+  LabeledDonutChart,
+  normalizeChartLabelMode,
+  type ChartLabelMode,
+  type DonutChartItem
+} from "@/components/charts/labeled-donut-chart";
 import { MetricCard } from "@/components/dashboard/metric-card";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -29,7 +33,7 @@ import { api } from "@/lib/api";
 import { categoryDisplayColor } from "@/lib/category-colors";
 import { useI18n } from "@/lib/i18n";
 import { getStoredSetting } from "@/lib/storage/index";
-import type { DashboardSummary, NetWorthSummary } from "@/lib/types";
+import type { CategoryAmount, DashboardSummary, NetWorthSummary } from "@/lib/types";
 import { formatMoney, toNumber } from "@/lib/utils";
 
 const SUBSCRIPTIONS_SETTING_KEY = "taskmoney.subscriptions.enabled";
@@ -38,20 +42,62 @@ function EmptyState({ label }: { label: string }) {
   return <div className="rounded-lg border border-dashed py-8 text-center text-sm text-muted-foreground">{label}</div>;
 }
 
+function buildCategoryDonut(
+  items: CategoryAmount[],
+  type: "income" | "expense",
+  labels: { other: string; uncategorized: string }
+): DonutChartItem[] {
+  const normalized = items
+    .map((item) => ({
+      name:
+        item.category_name === "__uncategorized__" || item.category_name === "Без категории"
+          ? labels.uncategorized
+          : item.category_name,
+      value: toNumber(item.amount),
+      color: categoryDisplayColor({
+        name: item.category_name ?? labels.uncategorized,
+        type,
+        color: item.color
+      })
+    }))
+    .filter((item) => item.value > 0)
+    .sort((first, second) => second.value - first.value);
+
+  const visible = normalized.slice(0, 8);
+  const rest = normalized.slice(8);
+  if (!rest.length) return visible;
+
+  return [
+    ...visible,
+    {
+      name: labels.other,
+      value: rest.reduce((sum, item) => sum + item.value, 0),
+      color: "#71717a"
+    }
+  ];
+}
+
 export function DashboardView() {
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [assetSummary, setAssetSummary] = useState<NetWorthSummary | null>(null);
   const [subscriptionsEnabled, setSubscriptionsEnabled] = useState(false);
+  const [chartLabelMode, setChartLabelMode] = useState<ChartLabelMode>("off");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const { dateLocale, moneyLocale, t } = useI18n();
 
   useEffect(() => {
-    Promise.all([api.dashboard.summary(), api.assets.summary(), getStoredSetting(SUBSCRIPTIONS_SETTING_KEY)])
-      .then(([nextSummary, nextAssetSummary, subscriptions]) => {
+    Promise.all([
+      api.dashboard.summary(),
+      api.assets.summary(),
+      getStoredSetting(SUBSCRIPTIONS_SETTING_KEY),
+      getStoredSetting(CHART_LABEL_MODE_SETTING_KEY)
+    ])
+      .then(([nextSummary, nextAssetSummary, subscriptions, labelMode]) => {
         setSummary(nextSummary);
         setAssetSummary(nextAssetSummary);
         setSubscriptionsEnabled(subscriptions === "true");
+        setChartLabelMode(normalizeChartLabelMode(labelMode));
       })
       .catch(() => setError(t.dashboard.error))
       .finally(() => setLoading(false));
@@ -66,32 +112,23 @@ export function DashboardView() {
     [dateLocale, summary, t.common.dateShort]
   );
 
-  const categoryPie = useMemo(() => {
-    const items =
-      summary?.expense_by_category.map((item) => ({
-        name:
-          item.category_name === "__uncategorized__" || item.category_name === "Без категории"
-            ? t.finances.uncategorized
-            : item.category_name,
-        value: toNumber(item.amount),
-        color: categoryDisplayColor({
-          name: item.category_name ?? t.finances.uncategorized,
-          type: "expense",
-          color: item.color
-        })
-      })) ?? [];
-    const visible = items.slice(0, 8);
-    const rest = items.slice(8);
-    if (!rest.length) return visible;
-    return [
-      ...visible,
-      {
-        name: t.finances.uncategorizedColumn,
-        value: rest.reduce((sum, item) => sum + item.value, 0),
-        color: "#71717a"
-      }
-    ];
-  }, [summary, t.finances.uncategorized, t.finances.uncategorizedColumn]);
+  const expenseCategoryPie = useMemo(
+    () =>
+      buildCategoryDonut(summary?.expense_by_category ?? [], "expense", {
+        other: t.finances.uncategorizedColumn,
+        uncategorized: t.finances.uncategorized
+      }),
+    [summary, t.finances.uncategorized, t.finances.uncategorizedColumn]
+  );
+
+  const incomeCategoryPie = useMemo(
+    () =>
+      buildCategoryDonut(summary?.income_by_category ?? [], "income", {
+        other: t.finances.uncategorizedColumn,
+        uncategorized: t.finances.uncategorized
+      }),
+    [summary, t.finances.uncategorized, t.finances.uncategorizedColumn]
+  );
 
   if (loading) {
     return <div className="rounded-lg border bg-card p-6 text-sm text-muted-foreground">{t.dashboard.loading}</div>;
@@ -139,6 +176,7 @@ export function DashboardView() {
           caption={t.dashboard.expensesCaption}
         />
         <MetricCard
+          className="hidden md:block"
           title={t.dashboard.cryptoValue}
           value={formatMoney(assetSummary?.crypto_total ?? 0, displayCurrency, moneyLocale)}
           icon={Wallet}
@@ -147,7 +185,47 @@ export function DashboardView() {
         />
       </section>
 
-      <details open className="rounded-lg border bg-card">
+      <details className="rounded-lg border bg-card md:hidden">
+        <summary className="cursor-pointer px-4 py-3 text-sm font-semibold">{t.dashboard.showCharts}</summary>
+        <div className="grid gap-4 border-t p-3">
+          <Card className="border-0 bg-background/40 shadow-none">
+            <CardContent className="h-52 p-2">
+              {dailyExpenses.length ? (
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={dailyExpenses}>
+                    <CartesianGrid strokeDasharray="3 3" className="stroke-border" />
+                    <XAxis dataKey="date" tickLine={false} axisLine={false} fontSize={10} />
+                    <YAxis tickLine={false} axisLine={false} fontSize={10} />
+                    <Tooltip formatter={(value) => formatMoney(Number(value), displayCurrency, moneyLocale)} />
+                    <Area type="monotone" dataKey="amount" stroke="#737373" fill="#737373" fillOpacity={0.16} />
+                  </AreaChart>
+                </ResponsiveContainer>
+              ) : (
+                <EmptyState label={t.dashboard.noExpensesThisMonth} />
+              )}
+            </CardContent>
+          </Card>
+          <Card className="border-0 bg-background/40 shadow-none">
+            <CardHeader className="p-3 pb-0">
+              <CardTitle className="text-sm">{t.dashboard.expenseCategories}</CardTitle>
+            </CardHeader>
+            <CardContent className={chartLabelMode === "off" ? "h-56 p-2" : "h-72 p-2"}>
+              {expenseCategoryPie.length ? (
+                <LabeledDonutChart
+                  currency={displayCurrency}
+                  data={expenseCategoryPie}
+                  labelMode={chartLabelMode}
+                  locale={moneyLocale}
+                />
+              ) : (
+                <EmptyState label={t.dashboard.noCategoryData} />
+              )}
+            </CardContent>
+          </Card>
+        </div>
+      </details>
+
+      <details open className="hidden rounded-lg border bg-card md:block">
         <summary className="cursor-pointer px-4 py-3 text-sm font-semibold">{t.dashboard.dailyExpenses}</summary>
         <div className="grid gap-4 border-t p-4 xl:grid-cols-[1.35fr_0.65fr]">
         <Card className="border-0 bg-background/40 shadow-none">
@@ -168,33 +246,43 @@ export function DashboardView() {
           </CardContent>
         </Card>
 
-        <Card className="border-0 bg-background/40 shadow-none">
-          <CardContent className="h-64 p-3">
-            {categoryPie.length ? (
-              <ResponsiveContainer width="100%" height="100%">
-                <PieChart>
-                  <Pie
-                    data={categoryPie}
-                    dataKey="value"
-                    nameKey="name"
-                    innerRadius={58}
-                    outerRadius={90}
-                    paddingAngle={1}
-                    stroke="hsl(var(--card))"
-                    strokeWidth={2}
-                  >
-                    {categoryPie.map((entry) => (
-                      <Cell key={entry.name} fill={entry.color} />
-                    ))}
-                  </Pie>
-                  <Tooltip formatter={(value) => formatMoney(Number(value), displayCurrency, moneyLocale)} />
-                </PieChart>
-              </ResponsiveContainer>
-            ) : (
-              <EmptyState label={t.dashboard.noCategoryData} />
-            )}
-          </CardContent>
-        </Card>
+        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-1">
+          <Card className="border-0 bg-background/40 shadow-none">
+            <CardHeader className="p-3 pb-0">
+              <CardTitle className="text-sm">{t.dashboard.expenseCategories}</CardTitle>
+            </CardHeader>
+            <CardContent className={chartLabelMode === "off" ? "h-64 p-3" : "h-80 p-3"}>
+              {expenseCategoryPie.length ? (
+                <LabeledDonutChart
+                  currency={displayCurrency}
+                  data={expenseCategoryPie}
+                  labelMode={chartLabelMode}
+                  locale={moneyLocale}
+                />
+              ) : (
+                <EmptyState label={t.dashboard.noCategoryData} />
+              )}
+            </CardContent>
+          </Card>
+
+          <Card className="border-0 bg-background/40 shadow-none">
+            <CardHeader className="p-3 pb-0">
+              <CardTitle className="text-sm">{t.dashboard.incomeCategories}</CardTitle>
+            </CardHeader>
+            <CardContent className={chartLabelMode === "off" ? "h-64 p-3" : "h-80 p-3"}>
+              {incomeCategoryPie.length ? (
+                <LabeledDonutChart
+                  currency={displayCurrency}
+                  data={incomeCategoryPie}
+                  labelMode={chartLabelMode}
+                  locale={moneyLocale}
+                />
+              ) : (
+                <EmptyState label={t.dashboard.noCategoryData} />
+              )}
+            </CardContent>
+          </Card>
+        </div>
         </div>
       </details>
 
